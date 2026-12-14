@@ -3,6 +3,7 @@ config.json
 session.json
 error_log.txt
 Historial_Microbiologia*.xlsx
+Historial_Microbiologia*.db
 Historial_Calidad.json
 Registro_COAs*.xlsx
 _backups/

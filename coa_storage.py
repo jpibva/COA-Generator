@@ -23,7 +23,8 @@ COA_REGISTRY = "Registro_COAs.xlsx"
 SESSION_FILE = "session.json"
 BACKUP_DIRNAME = "_backups"
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
-MICRO_HISTORY = os.path.join(APP_DIR, "Historial_Microbiologia.xlsx")
+MICRO_HISTORY = os.path.join(APP_DIR, "Historial_Microbiologia.db")          # SQLite (actual)
+MICRO_HISTORY_XLSX = os.path.join(APP_DIR, "Historial_Microbiologia.xlsx")    # Excel (anterior / exportación)
 QUALITY_HISTORY = os.path.join(APP_DIR, "Historial_Calidad.json")
 LOG_FILE = os.path.join(APP_DIR, "error_log.txt")
 
@@ -152,6 +153,193 @@ def load_coa_registry(base_dir=APP_DIR):
 
 
 def load_micro_history(history_file=MICRO_HISTORY):
+    """Historial micro {(cliente, producto_normalizado, lote): registro}. Acepta .db (SQLite) o .xlsx."""
+    if str(history_file).lower().endswith(".db"):
+        return _load_micro_history_db(history_file)
+    return _load_micro_history_xlsx(history_file)
+
+
+def save_micro_history_record(cliente, producto, lote, micro_values, config, formato_nombre="", history_file=MICRO_HISTORY):
+    """Guarda (o actualiza) los resultados micro de un lote. Acepta .db (SQLite) o .xlsx."""
+    claves = _claves_formato(micro_values, config, formato_nombre)
+    if str(history_file).lower().endswith(".db"):
+        return _save_micro_history_record_db(cliente, producto, lote, micro_values, claves, formato_nombre, history_file)
+    return _save_micro_history_record_xlsx(cliente, producto, lote, micro_values, claves, formato_nombre, history_file)
+
+
+def _claves_formato(micro_values, config, formato_nombre):
+    fmt = config["micro_formats"].get(formato_nombre, {})
+    tipo = fmt.get("tipo", "simple")
+    claves = []
+    for p in fmt.get("parametros", []):
+        clave = p["clave"]
+        if tipo == "n_series" and p.get("n_series", False):
+            claves.extend(f"{clave}_n{n}" for n in range(1, 6))
+        else:
+            claves.append(clave)
+    return claves or sorted(micro_values.keys())
+
+
+# ---------------- SQLite ----------------
+
+def _db_connect(db_file):
+    import sqlite3
+
+    _ensure_parent_dir(db_file)
+    con = sqlite3.connect(db_file, timeout=10)
+    con.execute("""CREATE TABLE IF NOT EXISTS micro (
+        cliente TEXT, cliente_norm TEXT, producto TEXT, producto_norm TEXT, lote TEXT,
+        formato TEXT, valores TEXT, fecha TEXT, fecha_iso TEXT,
+        PRIMARY KEY (cliente_norm, producto_norm, lote, formato))""")
+    return con
+
+
+def _migrar_excel_si_corresponde(db_file):
+    """Primera vez: copia el historial Excel existente a la base SQLite (el Excel queda intacto)."""
+    xlsx = os.path.splitext(db_file)[0] + ".xlsx"
+    if os.path.exists(db_file) or not os.path.exists(xlsx):
+        return
+    try:
+        import_micro_history_xlsx(xlsx, db_file, reemplazar=True)
+    except Exception as e:
+        logging.error(f"Error migrando historial micro a SQLite: {e}")
+
+
+def _load_micro_history_db(db_file):
+    _migrar_excel_si_corresponde(db_file)
+    history = {}
+    if not os.path.exists(db_file):
+        return history
+    try:
+        con = _db_connect(db_file)
+        try:
+            rows = con.execute("SELECT cliente, producto, producto_norm, lote, valores, fecha "
+                               "FROM micro ORDER BY fecha_iso DESC").fetchall()
+        finally:
+            con.close()
+        for cliente, producto, prod_norm, lote, valores, fecha in rows:
+            key = (str(cliente or "").lower().strip(), prod_norm, str(lote or "").strip())
+            record = {"Cliente": cliente, "Producto": producto, "Lote": lote}
+            record.update(json.loads(valores or "{}"))
+            record["Fecha"] = fecha
+            if key in history:   # el más reciente manda; los antiguos solo completan vacíos
+                for k, v in record.items():
+                    if v and not history[key].get(k):
+                        history[key][k] = v
+            else:
+                history[key] = record
+    except Exception as e:
+        logging.error(f"Error cargando historial micro (SQLite): {e}")
+    return history
+
+
+def _save_micro_history_record_db(cliente, producto, lote, micro_values, claves, formato_nombre, db_file, fecha=None):
+    _migrar_excel_si_corresponde(db_file)
+    try:
+        _create_backup(db_file)
+        ahora = fecha or datetime.now()
+        con = _db_connect(db_file)
+        try:
+            with con:
+                con.execute(
+                    "INSERT OR REPLACE INTO micro VALUES (?,?,?,?,?,?,?,?,?)",
+                    (cliente, cliente.lower().strip(), producto, normalize_product_name(producto), str(lote).strip(),
+                     formato_nombre or "General",
+                     json.dumps({k: micro_values.get(k, "") for k in claves}, ensure_ascii=False),
+                     ahora.strftime("%d/%m/%Y %H:%M"), ahora.isoformat(timespec="seconds")))
+        finally:
+            con.close()
+    except Exception as e:
+        logging.error(f"Error guardando historial micro (SQLite): {e}")
+
+
+def import_micro_history_xlsx(xlsx_file, db_file=MICRO_HISTORY, reemplazar=False):
+    """Carga un Historial_Microbiologia.xlsx (una hoja por formato) en la base SQLite."""
+    import openpyxl
+
+    if reemplazar and os.path.exists(db_file):
+        _create_backup(db_file, keep=10)
+        os.remove(db_file)
+    wb = openpyxl.load_workbook(xlsx_file, read_only=True)
+    n = 0
+    try:
+        con = _db_connect(db_file)
+        try:
+            with con:
+                for ws in wb.worksheets:
+                    rows = ws.iter_rows(values_only=True)
+                    headers = next(rows, None)
+                    if not headers or headers[0] is None:
+                        continue
+                    headers = [str(h) if h is not None else "" for h in headers]
+                    for row in rows:
+                        if not row or not row[0]:
+                            continue
+                        rec = dict(zip(headers, row))
+                        fecha_txt = str(rec.get("Fecha") or "")
+                        try:
+                            fecha = datetime.strptime(fecha_txt, "%d/%m/%Y %H:%M")
+                        except ValueError:
+                            fecha = datetime(2000, 1, 1)
+                        valores = {k: ("" if v is None else str(v)) for k, v in rec.items()
+                                   if k and k not in ("Cliente", "Producto", "Lote", "Fecha")}
+                        cliente, producto = str(rec.get("Cliente") or ""), str(rec.get("Producto") or "")
+                        con.execute(
+                            "INSERT OR REPLACE INTO micro VALUES (?,?,?,?,?,?,?,?,?)",
+                            (cliente, cliente.lower().strip(), producto, normalize_product_name(producto),
+                             str(rec.get("Lote") or "").strip(), ws.title,
+                             json.dumps(valores, ensure_ascii=False),
+                             fecha_txt or fecha.strftime("%d/%m/%Y %H:%M"), fecha.isoformat(timespec="seconds")))
+                        n += 1
+        finally:
+            con.close()
+    finally:
+        wb.close()
+    return n
+
+
+def export_micro_history_xlsx(xlsx_file, db_file=MICRO_HISTORY):
+    """Exporta la base SQLite a Excel con el formato de siempre (una hoja por formato)."""
+    import openpyxl
+
+    _migrar_excel_si_corresponde(db_file)
+    con = _db_connect(db_file)
+    try:
+        rows = con.execute("SELECT formato, cliente, producto, lote, valores, fecha FROM micro "
+                           "ORDER BY formato, fecha_iso").fetchall()
+    finally:
+        con.close()
+    wb = openpyxl.Workbook()
+    del wb[wb.sheetnames[0]]
+    hojas = {}
+    for formato, cliente, producto, lote, valores, fecha in rows:
+        valores = json.loads(valores or "{}")
+        nombre = re.sub(r'[\\/*?:\[\]]', '-', formato or "General")[:31]
+        if nombre not in hojas:
+            ws = wb.create_sheet(nombre)
+            hojas[nombre] = (ws, list(valores.keys()))
+            ws.append(["Cliente", "Producto", "Lote"] + hojas[nombre][1] + ["Fecha"])
+            for cell in ws[1]:
+                cell.font = openpyxl.styles.Font(bold=True)
+        ws, claves = hojas[nombre]
+        for k in valores:
+            if k not in claves:
+                claves.append(k)
+                ws.cell(row=1, column=3 + len(claves), value=k).font = openpyxl.styles.Font(bold=True)
+        fila = [cliente, producto, lote] + [valores.get(k, "") for k in claves]
+        ws.append(fila)
+        ws.cell(row=ws.max_row, column=4 + len(claves), value=fecha)
+    if not hojas:
+        wb.create_sheet("General").append(["Cliente", "Producto", "Lote", "Fecha"])
+    _ensure_parent_dir(xlsx_file)
+    _create_backup(xlsx_file)
+    wb.save(xlsx_file)
+    return len(rows)
+
+
+# ---------------- Excel (formato anterior) ----------------
+
+def _load_micro_history_xlsx(history_file=MICRO_HISTORY_XLSX):
     """Carga historial de TODAS las hojas del Excel (una por formato)."""
     history = {}
     if not os.path.exists(history_file):
@@ -186,24 +374,10 @@ def load_micro_history(history_file=MICRO_HISTORY):
     return history
 
 
-def save_micro_history_record(cliente, producto, lote, micro_values, config, formato_nombre="", history_file=MICRO_HISTORY):
+def _save_micro_history_record_xlsx(cliente, producto, lote, micro_values, claves, formato_nombre="", history_file=MICRO_HISTORY_XLSX):
     """Guarda en una hoja separada por formato microbiológico."""
     try:
         import openpyxl
-
-        fmt = config["micro_formats"].get(formato_nombre, {})
-        params = fmt.get("parametros", [])
-        tipo = fmt.get("tipo", "simple")
-        claves = []
-        for p in params:
-            clave = p["clave"]
-            if tipo == "n_series" and p.get("n_series", False):
-                for n in range(1, 6):
-                    claves.append(f"{clave}_n{n}")
-            else:
-                claves.append(clave)
-        if not claves:
-            claves = sorted(micro_values.keys())
 
         headers = ["Cliente", "Producto", "Lote"] + claves + ["Fecha"]
         nombre_limpio = re.sub(r'[\\/*?:\[\]]', '-', formato_nombre or "General")

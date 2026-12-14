@@ -58,6 +58,8 @@ from coa_storage import (
     LOG_FILE,
     MICRO_HISTORY,
     _create_backup,
+    export_micro_history_xlsx,
+    import_micro_history_xlsx,
     find_quality_matches,
     load_coa_registry,
     load_quality_history,
@@ -765,6 +767,9 @@ class COAGeneratorApp:
         btn_backup = self._crear_boton_icono(db_f, "Restaurar Backups Automáticos", "backup.png", self._abrir_ventana_restaurar, emoji="⏱")
         btn_backup.grid(row=0, column=2, sticky=tk.W, padx=10)
 
+        ttk.Button(db_f, text="📤 Exportar Historial Micro a Excel",
+                   command=self._exportar_historial_micro).grid(row=1, column=1, sticky=tk.W, padx=10, pady=(6, 0))
+
         ttk.Separator(outer, orient="horizontal").pack(fill=tk.X, pady=12)
         
         bot_row = ttk.Frame(outer)
@@ -1015,17 +1020,29 @@ class COAGeneratorApp:
         
         if confirm:
             try:
-                # 1. Hacer respaldo del actual en _backups/ (visible en "Restaurar Backups")
-                _create_backup(MICRO_HISTORY, keep=10)
-                
-                # 2. Reemplazar con el nuevo archivo
-                shutil.copy2(filepath, MICRO_HISTORY)
-                
-                messagebox.showinfo("Éxito", "El historial de microbiología ha sido cargado correctamente.\n\nEl programa usará esta base de datos a partir de ahora.")
+                # Respaldo de la base actual en _backups/ y carga del Excel en la base SQLite
+                n = import_micro_history_xlsx(filepath, MICRO_HISTORY, reemplazar=True)
+                messagebox.showinfo("Éxito", f"Se importaron {n} registro(s) de microbiología.\n\n"
+                                    "El programa usará esta base de datos a partir de ahora.")
             except Exception as e:
                 logging.error(f"Error importando historial micro: {e}")
                 messagebox.showerror("Error", f"No se pudo cargar el archivo.\nAsegúrate de no tener el Excel abierto.\n\nDetalle:\n{e}")
     
+    def _exportar_historial_micro(self):
+        path = filedialog.asksaveasfilename(
+            title="Exportar historial de microbiología",
+            defaultextension=".xlsx", filetypes=[("Excel files", "*.xlsx")],
+            initialfile=f"Historial_Microbiologia_{datetime.now().strftime('%Y%m%d')}.xlsx")
+        if not path:
+            return
+        try:
+            n = export_micro_history_xlsx(path, MICRO_HISTORY)
+            if messagebox.askyesno("Exportado", f"Se exportaron {n} registro(s).\n\n¿Abrir el archivo?"):
+                self._open_file_path(path)
+        except Exception as e:
+            logging.error(f"Error exportando historial micro: {e}")
+            messagebox.showerror("Error", f"No se pudo exportar:\n{e}")
+
     def _abrir_ventana_restaurar(self):
         import glob
         import re
