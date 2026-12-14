@@ -15,11 +15,17 @@ from coa_formats import (
 )
 
 
-CONFIG_FILE = "config.json"
-MICRO_HISTORY = "Historial_Microbiologia.xlsx"
+# Todas las rutas quedan ancladas a la carpeta del programa, para que abrir la
+# app desde otro directorio (acceso directo, terminal) no cree archivos sueltos.
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
 COA_REGISTRY = "Registro_COAs.xlsx"
 SESSION_FILE = "session.json"
 BACKUP_DIRNAME = "_backups"
+CONFIG_FILE = os.path.join(APP_DIR, "config.json")
+MICRO_HISTORY = os.path.join(APP_DIR, "Historial_Microbiologia.xlsx")
+QUALITY_HISTORY = os.path.join(APP_DIR, "Historial_Calidad.json")
+LOG_FILE = os.path.join(APP_DIR, "error_log.txt")
 
 
 def _ensure_parent_dir(path):

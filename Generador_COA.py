@@ -16,6 +16,7 @@ import sys
 from datetime import datetime
 from PIL import Image, ImageTk
 import threading
+import unicodedata
 
 from coa_formats import DEFAULT_BRAND_MAP, DEFAULT_CLIENT_MAP
 from coa_template_match import score_template_candidate
@@ -23,8 +24,10 @@ from coa_template_match import score_template_candidate
 from coa_storage import (
     CONFIG_FILE,
     COA_REGISTRY,
+    LOG_FILE,
     MICRO_HISTORY,
     SESSION_FILE,
+    _create_backup,
     get_registro_path as _storage_get_registro_path,
     load_config,
     load_micro_history,
@@ -47,8 +50,29 @@ config = load_config(CONFIG_FILE)
 logging.basicConfig(
     level=logging.ERROR,
     format='%(asctime)s - %(levelname)s - %(message)s',
-    filename='error_log.txt', filemode='w'
+    filename=LOG_FILE, filemode='a', encoding='utf-8'
 )
+
+CAMERICAN_QUALITY_OPTION = "* Plantilla (Camerican) *"
+
+
+def _fold(text):
+    """Minúsculas y sin tildes: 'Arándano' -> 'arandano', 'Piña' -> 'pina'."""
+    text = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in text if not unicodedata.combining(ch)).lower()
+
+
+def _resolve_format_name(nombre, disponibles):
+    """Busca un formato por nombre ignorando tildes/espacios: exacto primero, luego prefijo."""
+    clave = _fold(nombre).replace(" ", "")
+    disponibles = list(disponibles)
+    for cand in disponibles:
+        if _fold(cand).replace(" ", "") == clave:
+            return cand
+    for cand in disponibles:
+        if _fold(cand).replace(" ", "").startswith(clave[:6]):
+            return cand
+    return None
 
 
 def _normalizar_producto(nombre):
@@ -825,18 +849,37 @@ def is_livemore(cliente, producto_formato=""):
         return False
     return "livemore" in cliente.lower() or "livemore" in producto_formato.lower()
 
-def _calcular_exp(fecha_prod_str, años):
-    """Calcula fecha de expiración dado fecha de producción y años a sumar."""
+def _parse_fecha(fecha_str):
+    """Acepta DD/MM/AAAA, DD-MM-AAAA, DD/MM/AA, DD-MM-AA y AAAA-MM-DD. Devuelve datetime o None."""
+    fecha_str = (fecha_str or "").strip()
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y", "%Y-%m-%d", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(fecha_str, fmt)
+        except ValueError:
+            continue
+    return None
+
+def _sumar_años(dt, años):
+    """Suma años de forma segura: 29/02 pasa a 28/02 si el año destino no es bisiesto."""
     try:
-        for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%m/%d/%Y"):
-            try:
-                dt = datetime.strptime(fecha_prod_str, fmt)
-                return dt.replace(year=dt.year + años).strftime("%d-%m-%Y")
-            except ValueError:
-                continue
-    except Exception:
-        pass
-    return ""
+        return dt.replace(year=dt.year + años)
+    except ValueError:
+        return dt.replace(year=dt.year + años, day=28)
+
+def _calcular_exp(fecha_prod_str, años, out_fmt="%d-%m-%Y"):
+    """Calcula fecha de expiración dado fecha de producción y años a sumar. '' si no se puede."""
+    dt = _parse_fecha(fecha_prod_str)
+    if not dt:
+        return ""
+    return _sumar_años(dt, años).strftime(out_fmt)
+
+def años_vencimiento(cliente, producto_formato=""):
+    """3 años para clientes asiáticos especiales, 2 para Livemore, None para el resto."""
+    if is_special_customer(cliente):
+        return 3
+    if is_livemore(cliente, producto_formato):
+        return 2
+    return None
 
 def fill_lot_table(doc, lot_data):
     """
@@ -869,7 +912,7 @@ def fill_lot_table(doc, lot_data):
     qty_lines    = []
 
     livemore  = is_livemore(cliente, fmt_micro)
-    especial  = is_special_customer(cliente)
+    años_exp  = años_vencimiento(cliente, fmt_micro)
 
     for i, lote in enumerate(lotes):
         fecha  = fechas[i] if i < len(fechas) else ""
@@ -885,8 +928,8 @@ def fill_lot_table(doc, lot_data):
         fechas_fmt.append(fecha_fmt)
         qty_lines.append(f"{lote} = {cajas} cases")
 
-        if livemore:
-            exp_date = _calcular_exp(fecha, 2)
+        if años_exp:
+            exp_date = _calcular_exp(fecha, años_exp) or "N/A"
             exp_lines.append(f"{lote} / {exp_date}")
 
     for table in doc.tables:
@@ -907,8 +950,8 @@ def fill_lot_table(doc, lot_data):
 
             elif "packed" in label and "name" not in label:
                 set_cell_tahoma_9(row.cells[1], "\n".join(packed_lines))
-                # Buscar "Expiration date" en la misma fila (col 2) — solo Livemore
-                if livemore and len(row.cells) > 3:
+                # "Expiration date" en la misma fila (col 2) — Livemore y clientes especiales
+                if exp_lines and len(row.cells) > 3:
                     label2 = row.cells[2].text.strip().lower()
                     if ("expir" in label2 or "best before" in label2) and exp_lines:
                         set_cell_tahoma_9(row.cells[3], "\n".join(exp_lines))
@@ -938,12 +981,48 @@ def format_shipment_number(raw):
     numeric = re.sub(r'\D', '', raw)
     return f"E-{numeric.zfill(5)}" if numeric else "SIN_EMBARQUE"
 
+def _parse_pdf_number(txt):
+    """
+    Convierte números del PDF distinguiendo separador decimal y de miles.
+    Soporta formato chileno/europeo (1.234,56) y US (1,234.56):
+      '1.200' -> 1200   '1,200' -> 1200   '500,00' -> 500   '500.00' -> 500
+      '1.234,5' -> 1234.5   '1,234.50' -> 1234.5   '12,5' -> 12.5
+    Un único separador seguido de exactamente 3 dígitos se interpreta como miles.
+    """
+    t = re.sub(r"[^\d.,]", "", str(txt or ""))
+    if not t:
+        return 0.0
+    if "." in t and "," in t:
+        dec = "." if t.rfind(".") > t.rfind(",") else ","
+        miles = "," if dec == "." else "."
+        t = t.replace(miles, "").replace(dec, ".")
+    elif "." in t or "," in t:
+        sep = "." if "." in t else ","
+        partes = t.split(sep)
+        if len(partes) > 2 or len(partes[-1]) == 3:
+            t = t.replace(sep, "")
+        else:
+            t = t.replace(sep, ".")
+    try:
+        return float(t)
+    except ValueError:
+        return 0.0
+
+def _parse_pdf_boxes(txt):
+    """Cantidad de cajas como texto entero ('500,00' -> '500', '1.200' -> '1200')."""
+    return str(int(round(_parse_pdf_number(txt))))
+
+def _parse_pdf_weight(txt):
+    """Peso como texto con punto decimal ('1.234,56' -> '1234.56')."""
+    val = _parse_pdf_number(txt)
+    return f"{val:.2f}".rstrip("0").rstrip(".") if val % 1 else str(int(val))
+
 def extract_data_from_pdf(pdf_path):
     data = {"general_info": {}, "products": []}
     with pdfplumber.open(pdf_path) as pdf:
         full_text = ""
         for page in pdf.pages:
-            full_text += page.extract_text(x_tolerance=2, y_tolerance=3) + "\n"
+            full_text += (page.extract_text(x_tolerance=2, y_tolerance=3) or "") + "\n"
         patterns = {
             "raw_embarque": r"(?:Boarding|Shipment|Embarque)\s*Nº?\s*([A-ZΕΝ\s-]*\d+)",
             "fecha_embarque": r"(?:Ex-Factory|Date|Fecha|Shipment Date)[:\s]+([0-9]{1,2}[-/][0-9]{1,2}[-/][0-9]{2,4})",
@@ -974,15 +1053,15 @@ def extract_data_from_pdf(pdf_path):
             product_name = m.group(1).strip() if m else "Producto Desconocido"
             uw = re.search(r'Net\s*Weight\s*\(unit\).*?\n\s*([\d,.]+)\s*Kgs', block, re.IGNORECASE | re.DOTALL)
             unit_weight = uw.group(1).replace(',', '.') if uw else "0"
-            lot_pat = re.compile(r"^(\d{5}(?:-\d+)?)\s+([\d,.]+)\s+([\d,.]+)\s+([\d,.]+)\s+([\d/]+)", re.MULTILINE)
+            lot_pat = re.compile(r"^(\d{5}(?:-\d+)?)\s+([\d,.]+)\s+([\d,.]+)\s+([\d,.]+)\s+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})", re.MULTILINE)
             lots = []
             for match in lot_pat.finditer(block):
                 lots.append({
                     "producto":         product_name,
                     "lote":             match.group(1),
-                    "cantidad":         match.group(2).replace(".", "").replace(",", ""),
-                    "peso_neto_total":  match.group(3).replace(".", "").replace(",", "."),
-                    "peso_bruto_total": match.group(4).replace(".", "").replace(",", "."),
+                    "cantidad":         _parse_pdf_boxes(match.group(2)),
+                    "peso_neto_total":  _parse_pdf_weight(match.group(3)),
+                    "peso_bruto_total": _parse_pdf_weight(match.group(4)),
                     "fecha_produccion": match.group(5),
                     "peso_x_unidad":    unit_weight
                 })
@@ -1278,22 +1357,9 @@ class MicrobiologyInputDialog(tk.Toplevel):
         sb.pack(side=tk.RIGHT, fill=tk.Y)
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        # Forzar inicio pegado arriba sin desplazamiento externo
+        # Forzar que el canvas arranque pegado arriba (y=0) sin espacios fantasma
         canvas.yview_moveto(0)
-
-        sf.bind("<Configure>", _ajustar_scroll)
-        canvas.bind("<Configure>", lambda e: canvas.itemconfig(win, width=e.width))
-
-        sb.pack(side=tk.RIGHT, fill=tk.Y)
-        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
-        # Obligar al canvas a iniciar en la posición (0,0) sin espacios fantasma
-        canvas.yview_moveto(0)
-        self.after(20, lambda: (canvas.yview_moveto(0), _ajustar_scroll()))
-
-        # Forzar que el canvas arranque pegado arriba (y=0)
-        canvas.yview_moveto(0)
-        self.after(50, lambda: canvas.yview_moveto(0))
+        self.after(50, lambda: (canvas.yview_moveto(0), _ajustar_scroll()))
 
         self.vars[producto][lote] = {}
         row_idx = 0
@@ -1330,20 +1396,11 @@ class MicrobiologyInputDialog(tk.Toplevel):
                 self.vars[producto][lote][clave] = var
                 row_idx += 1
 
-    def _apply_format_to_all(self, formato):
-        """Aplica el mismo formato micro a todos los productos y reconstruye tabs."""
-        for prod, fv in self.formato_vars.items():
-            fv.set(formato)
-        for prod, lotes in self._productos_lotes.items():
-            self._rebuild_lote_tabs(prod, lotes)
-        messagebox.showinfo("Formato aplicado",
-            f"Formato '{formato}' aplicado a todos los productos.")
-
     def _apply_arrow_nav(self):
         """Recolecta únicamente los campos Entry visibles para una navegación sin interrupciones."""
         entries = []
         def _collect(w):
-            if isinstance(w, (ttk.Entry, tk.Entry)):
+            if isinstance(w, (ttk.Entry, tk.Entry)) and not isinstance(w, ttk.Combobox):
                 try:
                     if w.winfo_viewable():
                         entries.append(w)
@@ -1784,11 +1841,7 @@ def _detect_micro_format(cliente, producto=""):
         return "Camerican"
 
     def _resolve(fmt_name):
-        for cfg_name in config.get('micro_formats', {}):
-            if cfg_name.lower().replace(' ','').startswith(
-                    fmt_name.lower().replace(' ','')[:6]):
-                return cfg_name
-        return fmt_name
+        return _resolve_format_name(fmt_name, config.get('micro_formats', {})) or fmt_name
 
     # 2. Buscar por MARCA en el producto primero (es más específico que el cliente)
     for entry in config.get('brand_map', DEFAULT_BRAND_MAP):
@@ -1866,14 +1919,23 @@ def _detect_quality_format(producto, cliente=""):
     # 5. Detección genérica por tipo de fruta
     for fmt_name, kws in sorted(QUALITY_KEYWORDS.items(), key=lambda x: -max(len(k) for k in x[1])):
         for kw in kws:
-            if kw in prod_low:
-                for cfg_name in config.get('quality_formats', {}):
-                    if cfg_name.lower().replace(' ','').startswith(fmt_name.lower().replace(' ','')[:6]):
-                        return cfg_name
-                return fmt_name
+            if kw in _fold(prod_low):
+                return _resolve_format_name(fmt_name, config.get('quality_formats', {})) or fmt_name
 
     quality_keys = list(config.get('quality_formats', {}).keys())
     return quality_keys[0] if quality_keys else ''
+# Paletas de la app: los nombres del selector salen de estas claves.
+TEMAS = {
+    "Frutiger Aero":     {"bg": "#D4E6F1", "bg2": "#EAF2F8", "accent": "#3498DB", "fg": "#154360", "entry_bg": "#FFFFFF", "entry_fg": "#154360", "success": "#1E7C42", "done_bg": "#C8DFF0", "btn_txt": "white", "status": "#255F96", "work": "#1A4F7A"},
+    "Naranja Atardecer": {"bg": "#FDF2E9", "bg2": "#FEF9E7", "accent": "#E67E22", "fg": "#6E2C00", "entry_bg": "#FFFFFF", "entry_fg": "#6E2C00", "success": "#D35400", "done_bg": "#FDEBD0", "btn_txt": "white", "status": "#BA4A00", "work": "#873600"},
+    "Modo Oscuro Pro":   {"bg": "#121212", "bg2": "#1E1E1E", "accent": "#BB86FC", "fg": "#E0E0E0", "entry_bg": "#2C2C2C", "entry_fg": "#FFFFFF", "success": "#03DAC6", "done_bg": "#272727", "btn_txt": "black", "status": "#000000", "work": "#121212"},
+    "Cyberpunk":         {"bg": "#0B0C10", "bg2": "#1F2833", "accent": "#66FCF1", "fg": "#C5C6C7", "entry_bg": "#121212", "entry_fg": "#66FCF1", "success": "#45A29E", "done_bg": "#1A1A1D", "btn_txt": "black", "status": "#0B0C10", "work": "#000000"},
+    "Rojo Carmesí":      {"bg": "#FDEDEC", "bg2": "#FADBD8", "accent": "#E74C3C", "fg": "#78281F", "entry_bg": "#FFFFFF", "entry_fg": "#78281F", "success": "#B03A2E", "done_bg": "#F5B7B1", "btn_txt": "white", "status": "#943126", "work": "#641E16"},
+    "Celeste Menta":     {"bg": "#E0F7FA", "bg2": "#E0F2F1", "accent": "#00ACC1", "fg": "#004D40", "entry_bg": "#FFFFFF", "entry_fg": "#004D40", "success": "#00796B", "done_bg": "#B2DFDB", "btn_txt": "white", "status": "#006064", "work": "#004D40"},
+    "Azul GitHub":       {"bg": "#F6F8FA", "bg2": "#FFFFFF", "accent": "#0969DA", "fg": "#24292F", "entry_bg": "#F6F8FA", "entry_fg": "#24292F", "success": "#2DA44E", "done_bg": "#EAF0F6", "btn_txt": "white", "status": "#24292F", "work": "#1F2328"},
+    "Nordic Slate":      {"bg": "#2E3440", "bg2": "#3B4252", "accent": "#88C0D0", "fg": "#ECEFF4", "entry_bg": "#434C5E", "entry_fg": "#ECEFF4", "success": "#A3BE8C", "done_bg": "#434C5E", "btn_txt": "black", "status": "#2E3440", "work": "#2E3440"}
+}
+
 class COAGeneratorApp:
     def _crear_boton_icono(self, parent, text, icon_name, command, state=tk.NORMAL, style="TButton", size=(20, 20), emoji=""):
         """Intenta cargar un PNG de la carpeta 'iconos', si no existe, usa el emoji de respaldo."""
@@ -1907,16 +1969,6 @@ class COAGeneratorApp:
         return None
     def _aplicar_tema(self, nombre_tema, guardar=False):
         """Aplica la paleta de colores inmersiva a ABSOLUTAMENTE TODOS los widgets."""
-        TEMAS = {
-            "Frutiger Aero":     {"bg": "#D4E6F1", "bg2": "#EAF2F8", "accent": "#3498DB", "fg": "#154360", "entry_bg": "#FFFFFF", "entry_fg": "#154360", "success": "#1E7C42", "done_bg": "#C8DFF0", "btn_txt": "white", "status": "#255F96", "work": "#1A4F7A"},
-            "Naranja Atardecer": {"bg": "#FDF2E9", "bg2": "#FEF9E7", "accent": "#E67E22", "fg": "#6E2C00", "entry_bg": "#FFFFFF", "entry_fg": "#6E2C00", "success": "#D35400", "done_bg": "#FDEBD0", "btn_txt": "white", "status": "#BA4A00", "work": "#873600"},
-            "Modo Oscuro Pro":   {"bg": "#121212", "bg2": "#1E1E1E", "accent": "#BB86FC", "fg": "#E0E0E0", "entry_bg": "#2C2C2C", "entry_fg": "#FFFFFF", "success": "#03DAC6", "done_bg": "#272727", "btn_txt": "black", "status": "#000000", "work": "#121212"},
-            "Cyberpunk":         {"bg": "#0B0C10", "bg2": "#1F2833", "accent": "#66FCF1", "fg": "#C5C6C7", "entry_bg": "#121212", "entry_fg": "#66FCF1", "success": "#45A29E", "done_bg": "#1A1A1D", "btn_txt": "black", "status": "#0B0C10", "work": "#000000"},
-            "Rojo Carmesí":      {"bg": "#FDEDEC", "bg2": "#FADBD8", "accent": "#E74C3C", "fg": "#78281F", "entry_bg": "#FFFFFF", "entry_fg": "#78281F", "success": "#B03A2E", "done_bg": "#F5B7B1", "btn_txt": "white", "status": "#943126", "work": "#641E16"},
-            "Celeste Menta":     {"bg": "#E0F7FA", "bg2": "#E0F2F1", "accent": "#00ACC1", "fg": "#004D40", "entry_bg": "#FFFFFF", "entry_fg": "#004D40", "success": "#00796B", "done_bg": "#B2DFDB", "btn_txt": "white", "status": "#006064", "work": "#004D40"},
-            "Azul GitHub":       {"bg": "#F6F8FA", "bg2": "#FFFFFF", "accent": "#0969DA", "fg": "#24292F", "entry_bg": "#F6F8FA", "entry_fg": "#24292F", "success": "#2DA44E", "done_bg": "#EAF0F6", "btn_txt": "white", "status": "#24292F", "work": "#1F2328"},
-            "Nordic Slate":      {"bg": "#2E3440", "bg2": "#3B4252", "accent": "#88C0D0", "fg": "#ECEFF4", "entry_bg": "#434C5E", "entry_fg": "#ECEFF4", "success": "#A3BE8C", "done_bg": "#434C5E", "btn_txt": "black", "status": "#2E3440", "work": "#2E3440"}
-        }
 
         t = TEMAS.get(nombre_tema, TEMAS["Frutiger Aero"])
         self.current_theme_colors = t  # Guardamos el tema actual en memoria
@@ -1964,9 +2016,7 @@ class COAGeneratorApp:
 
         if guardar:
             config["tema_visual"] = nombre_tema
-            from coa_storage import save_config
             save_config(config)
-            from tkinter import messagebox
             messagebox.showinfo("Tema Guardado", f"El tema '{nombre_tema}' se ha guardado como predeterminado.")
     def __init__(self, root):
         self.root = root
@@ -2192,22 +2242,24 @@ class COAGeneratorApp:
             event.widget.icursor(tk.END)
 
         def _collect(w):
-            if isinstance(w, (ttk.Entry, tk.Entry)):
+            if isinstance(w, (ttk.Entry, tk.Entry)) and not isinstance(w, ttk.Combobox):
                 try:
                     if w.winfo_viewable():
                         entries.append(w)
                         # Vincular el evento de recibir foco al clic o TAB
-                        w.bind("<FocusIn>", _seleccionar_todo) 
+                        w.bind("<FocusIn>", _seleccionar_todo)
                 except Exception:
                     pass
             for child in w.winfo_children():
                 _collect(child)
-                
+
         _collect(self.root)
         if entries:
             register_arrow_nav(entries)
-        # Re-registrar cada vez que se cargue un PDF
-        self.root.after(2000, self._apply_arrow_nav_main)
+
+    def _refresh_nav(self):
+        """Re-registra la navegación con flechas cuando cambian los campos visibles."""
+        self.root.after(150, self._apply_arrow_nav_main)
 
     def _build_generator_tab(self):
         # ── Canvas + scrollbar vertical ────────────────────────────────
@@ -2515,11 +2567,8 @@ class COAGeneratorApp:
         ttk.Label(row_theme, text="Paleta de Colores:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 10))
         
         self.tema_var = tk.StringVar(value=config.get("tema_visual", "Frutiger Aero"))
-        combo_tema = ttk.Combobox(row_theme, textvariable=self.tema_var, values=[
-            "Frutiger Aero", "Modo Oscuro Pro", "Cyberpunk Naranja", 
-            "Rojo Carmesí Soft", "Naranja Atardecer", "Celeste Menta", 
-            "Azul GitHub Light", "Nordic Slate"
-        ], state="readonly", width=22)
+        combo_tema = ttk.Combobox(row_theme, textvariable=self.tema_var,
+                                  values=list(TEMAS.keys()), state="readonly", width=22)
         combo_tema.pack(side=tk.LEFT, padx=(0, 10))
         
         # Botón 1: Vista previa rápida
@@ -2620,7 +2669,7 @@ class COAGeneratorApp:
         text_widget.config(state=tk.NORMAL)
         text_widget.delete(1.0, tk.END)
         try:
-            log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "error_log.txt")
+            log_path = LOG_FILE
             if os.path.exists(log_path):
                 with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                     lineas = f.read().splitlines()[-200:]
@@ -2636,8 +2685,7 @@ class COAGeneratorApp:
         if not messagebox.askyesno("Limpiar log", "Borrar el registro de errores?"):
             return
         try:
-            log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "error_log.txt")
-            open(log_path, "w").close()
+            open(LOG_FILE, "w").close()
             self._refresh_log(text_widget)
         except Exception as e:
             messagebox.showerror("Error", f"No se pudo limpiar: {e}")
@@ -2709,10 +2757,8 @@ class COAGeneratorApp:
         
         if confirm:
             try:
-                # 1. Hacer respaldo del actual si existe
-                if os.path.exists(MICRO_HISTORY):
-                    backup_name = f"Historial_Microbiologia_BACKUP_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-                    shutil.copy2(MICRO_HISTORY, backup_name)
+                # 1. Hacer respaldo del actual en _backups/ (visible en "Restaurar Backups")
+                _create_backup(MICRO_HISTORY, keep=10)
                 
                 # 2. Reemplazar con el nuevo archivo
                 shutil.copy2(filepath, MICRO_HISTORY)
@@ -2858,7 +2904,7 @@ class COAGeneratorApp:
             for w in brix_frame.winfo_children(): w.destroy()
             self.brix_ph_vars[producto] = {}
 
-        if fmt_nombre == "* Plantilla (Camerican) *":
+        if fmt_nombre == CAMERICAN_QUALITY_OPTION:
             # --- MODO LECTURA DE PLANTILLA ---
             tdata = getattr(self, "camerican_template_data", {}).get(producto, {})
             cam_brix_labels = tdata.get("brix_labels", [])
@@ -2947,6 +2993,7 @@ class COAGeneratorApp:
                 ttk.Entry(row, textvariable=var, width=10).pack(side=tk.LEFT)
                 self.quality_vars[producto][nombre] = var
 
+            self._refresh_nav()
             add_row = ttk.Frame(parent_frame)
             add_row.pack(anchor=tk.W, padx=4, pady=(4,0))
             self._crear_boton_icono(add_row, "Agregar parámetro", "add.png", lambda p=producto, pf=parent_frame, n=ncols: self._add_quality_param(p, pf, n), style="Small.TButton", emoji="+").pack(side=tk.LEFT)
@@ -2979,98 +3026,8 @@ class COAGeneratorApp:
             if new_key and k in self.quality_vars[producto]:
                 self.quality_vars[producto][new_key] = self.quality_vars[producto].pop(k)
         nombre_var.trace_add("write", _update_key)
+        self._refresh_nav()
 
-
-    def agregar_micro_a_coa(self):
-        """Permite agregar microbiología a un COA .docx ya generado."""
-        # 1. Seleccionar el COA existente
-        coa_path = filedialog.askopenfilename(
-            title="Selecciona el COA al que agregar microbiología",
-            filetypes=[("Word files", "*.docx")],
-            initialdir=self.output_folder.get() or config.get("output_folder", "")
-        )
-        if not coa_path:
-            return
-
-        # 2. Pedir nombre de producto y cliente para mostrar la ventana correcta
-        info_win = tk.Toplevel(self.root)
-        info_win.title("Configurar microbiología")
-        info_win.geometry("420x200")
-        info_win.grab_set()
-
-        ttk.Label(info_win, text="Producto:").grid(row=0, column=0, padx=10, pady=8, sticky="e")
-        prod_var = tk.StringVar(value=os.path.basename(coa_path).replace(".docx",""))
-        ttk.Entry(info_win, textvariable=prod_var, width=35).grid(row=0, column=1, padx=10, pady=8)
-
-        ttk.Label(info_win, text="Cliente:").grid(row=1, column=0, padx=10, pady=8, sticky="e")
-        cli_var = tk.StringVar(value=self.all_data.get("general_info",{}).get("cliente","") if self.all_data else "")
-        ttk.Entry(info_win, textvariable=cli_var, width=35).grid(row=1, column=1, padx=10, pady=8)
-
-        ttk.Label(info_win, text="Lote(s) (separados por coma):").grid(row=2, column=0, padx=10, pady=8, sticky="e")
-        lote_var = tk.StringVar()
-        ttk.Entry(info_win, textvariable=lote_var, width=35).grid(row=2, column=1, padx=10, pady=8)
-
-        def _continuar():
-            producto  = prod_var.get().strip() or "Producto"
-            cliente   = cli_var.get().strip()
-            lotes_raw = lote_var.get().strip()
-            lotes     = [l.strip() for l in lotes_raw.split(",") if l.strip()] if lotes_raw else ["Lote 1"]
-            info_win.destroy()
-
-            # 3. Detectar formato micro por cliente
-            fmt_auto = _detect_micro_format(cliente, producto)
-
-            # 4. Abrir ventana de microbiología
-            micro_history = load_micro_history()
-            dialogo = MicrobiologyInputDialog(
-                self.root,
-                {producto: lotes},
-                {producto: fmt_auto},
-                cliente,
-                micro_history
-            )
-            self.root.wait_window(dialogo)
-            if not dialogo.confirmed:
-                return
-
-            micro_results  = dialogo.get_results()
-            micro_formatos = dialogo.get_formatos()
-            micro_per_lote = micro_results.get(producto, {})
-            fmt_nombre     = micro_formatos.get(producto, fmt_auto)
-            fmt            = config["micro_formats"].get(fmt_nombre, {})
-            tipo_micro     = fmt.get("tipo", "simple")
-
-            # 5. Cargar el COA, llenar micro y guardar
-            try:
-                doc = Document(coa_path)
-                if tipo_micro == "camerican":
-                    duplicate_camerican_tables(doc, lotes, micro_per_lote)
-                elif tipo_micro == "n_series":
-                    duplicate_n_series_tables(doc, lotes, micro_per_lote)
-                    micro_tables = find_micro_tables(doc)
-                    for _, table, tipo_tabla in micro_tables:
-                        if tipo_tabla == "small":
-                            fill_micro_small(table, lotes, micro_per_lote)
-                            break
-                else:
-                    micro_tables = find_micro_tables(doc)
-                    for _, table, tipo_tabla in micro_tables:
-                        if tipo_tabla == "main":
-                            fill_micro_simple(doc, table, lotes, micro_per_lote)
-                        elif tipo_tabla == "small":
-                            fill_micro_small(table, lotes, micro_per_lote)
-
-                doc.save(coa_path)
-                for lote_k, lote_vals in micro_per_lote.items():
-                    save_micro_history_record(cliente, producto, lote_k, lote_vals, fmt_nombre)
-                messagebox.showinfo("Listo",
-                    f"Microbiología agregada y guardada en:\n{os.path.basename(coa_path)}")
-            except Exception as e:
-                logging.exception("Error al agregar micro a COA")
-                messagebox.showerror("Error", f"No se pudo actualizar el COA:\n{e}")
-
-        ttk.Button(info_win, text="Continuar →", command=_continuar).grid(
-            row=3, column=0, columnspan=2, pady=12)
 
     def open_registro(self):
         path = get_registro_path()
@@ -3088,9 +3045,12 @@ class COAGeneratorApp:
         """Muestra un menú desplegable si se generaron múltiples COAs."""
         if not hasattr(self, "last_generated_files") or not self.last_generated_files:
             if self.last_generated_file:
-                self.open_last_file()
+                self._open_file_path(self.last_generated_file)
             else:
                 messagebox.showinfo("Abrir COA", "Aún no has generado archivos en esta sesión.")
+            return
+        if len(self.last_generated_files) == 1:
+            self._open_file_path(self.last_generated_files[0])
             return
 
         menu = tk.Menu(self.root, tearoff=0)
@@ -3152,6 +3112,7 @@ class COAGeneratorApp:
             if embarque_v:
                 self._check_embarque_duplicado(embarque_v, po_v)
             self.view_pdf_button['state'] = tk.NORMAL
+            self._refresh_nav()
         except Exception as e:
             messagebox.showerror("Error Crítico", f"Error al procesar el PDF:\n{e}")
         finally:
@@ -3200,9 +3161,9 @@ class COAGeneratorApp:
             # Obtener lista y ordenarla alfabéticamente
             opciones = sorted(list(config["quality_formats"].keys()), key=lambda x: x.lower())
             if es_camerican:
-                opciones.insert(0, "* Plantilla (Camerican) *")
+                opciones.insert(0, CAMERICAN_QUALITY_OPTION)
 
-            auto_fmt = "* Plantilla (Camerican) *" if es_camerican else _detect_quality_format(prod, cliente_actual)
+            auto_fmt = CAMERICAN_QUALITY_OPTION if es_camerican else _detect_quality_format(prod, cliente_actual)
             fmt_var = tk.StringVar(value=auto_fmt if auto_fmt in opciones else (opciones[0] if opciones else ""))
             self.quality_formato[prod] = fmt_var
 
@@ -3414,7 +3375,7 @@ class COAGeneratorApp:
             return
 
         # Refrescar los campos solo si el usuario tiene seleccionado el Modo Plantilla
-        if self.quality_formato.get(producto, tk.StringVar()).get() == "* Plantilla (Camerican) *":
+        if self.quality_formato.get(producto, tk.StringVar()).get() == CAMERICAN_QUALITY_OPTION:
             self._build_quality_fields(producto)
 
     def clear_products(self):
@@ -3841,14 +3802,9 @@ class COAGeneratorApp:
                     "Expiration Date":               "",
                 }
 
-                if is_special_customer(cliente_actual):
-                    exp = []
-                    for ds in final_fechas:
-                        try:
-                            pd_ = datetime.strptime(ds, '%d/%m/%Y')
-                            exp.append(pd_.replace(year=pd_.year + 3).strftime('%d/%m/%Y'))
-                        except ValueError:
-                            exp.append("N/A")
+                años_exp = años_vencimiento(cliente_actual, self._micro_formatos.get(producto, ""))
+                if años_exp:
+                    exp = [_calcular_exp(ds, años_exp, "%d/%m/%Y") or "N/A" for ds in final_fechas]
                     replacements["Expiration Date"] = ", ".join(exp)
 
                 # Agregar Brix y pH
@@ -3890,7 +3846,7 @@ class COAGeneratorApp:
                 fmt_calidad  = self.quality_formato.get(producto, tk.StringVar()).get()
                 q_vars       = self.quality_vars.get(producto, {})
 
-                if fmt_calidad == "__camerican__" and "__camerican_matrix__" in q_vars:
+                if fmt_calidad == CAMERICAN_QUALITY_OPTION and "__camerican_matrix__" in q_vars:
                     # Camerican: llenar tabla de defectos con matrix
                     raw_matrix = q_vars["__camerican_matrix__"]
                     frutas_cam = q_vars.get("__frutas__", [])
@@ -3970,9 +3926,9 @@ class COAGeneratorApp:
                 self.root.after(1200, lambda: self.progress_bar.pack_forget())
                 self.status_label['text'] = f"¡Proceso completado! Se generaron {generated_files} COA(s)."
                 self.open_folder_button.pack(side=tk.RIGHT, padx=5)
-                if generated_files == 1:
-                    self.last_generated_file = generated_files_paths[0]
-                    self.open_file_button.pack(side=tk.RIGHT, padx=5)
+                self.last_generated_files = list(generated_files_paths)
+                self.last_generated_file  = generated_files_paths[-1]
+                self.open_file_button.pack(side=tk.RIGHT, padx=5)
                 messagebox.showinfo("Proceso Completado",
                     f"Se generaron {generated_files} COA(s) para el embarque {embarque}.\n"
                     f"Registro actualizado en '{COA_REGISTRY}'.")
@@ -4006,58 +3962,7 @@ def aplicar_menu_click_derecho(root):
     root.bind_all("<Button-3>", mostrar_menu)  # Windows / Mac
 
 
-import json
-
-def inyectar_formatos_fuerza_bruta():
-    """Obliga a la app a guardar la lista completa de 38 formatos en el config que esté usando."""
-    fmt = {
-        "Mixes / Berries": {"descripcion": "Mix de frutas y berries en general", "columnas": 2, "parametros": [{"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": ""}, {"nombre": "Color variation", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Splits / Crumble", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}]},
-        "Mora": {"descripcion": "Mora (Blackberry)", "columnas": 2, "parametros": [{"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": ""}, {"nombre": "Color variation", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Splits", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}]},
-        "Arándano": {"descripcion": "Arándano (Blueberry)", "columnas": 2, "parametros": [{"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mould, sun damage", "defecto": "0.00"}, {"nombre": "Russet", "defecto": ""}, {"nombre": "Dehydration", "defecto": ""}, {"nombre": "Color Variation", "defecto": ""}, {"nombre": "Overmatured / crushed", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}, {"nombre": "Foreign Matter", "defecto": "0.00"}]},
-        "Cereza": {"descripcion": "Cereza (Cherry)", "columnas": 2, "parametros": [{"nombre": "Color Variation", "defecto": ""}, {"nombre": "Pits", "defecto": "0.00"}, {"nombre": "Stem / Stalks", "defecto": "0.00"}, {"nombre": "Mould, sun damage", "defecto": ""}, {"nombre": "Insect damage", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": "0.00"}, {"nombre": "Broken / Crumble", "defecto": ""}, {"nombre": "Blocked", "defecto": "0.00"}, {"nombre": "Foreign Material", "defecto": "0.00"}, {"nombre": "Vegetable Material", "defecto": "0.50"}]},
-        "Frutilla": {"columnas": 2, "descripcion": "Frutilla (Strawberry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem / Stalks", "limit": "", "defecto": ""}, {"nombre": "Mould, sun damage", "limit": "", "defecto": ""}, {"nombre": "Insect damage", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Blocked", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.50"}]},
-        "Frambuesa / Crumble": {"descripcion": "Frambuesa y crumble (3 columnas: Limit + Results)", "columnas": 3, "parametros": [{"nombre": "Stem", "limit": "1 unit", "defecto": ""}, {"nombre": "Foreign Vegetable Matter", "limit": "4 units", "defecto": ""}, {"nombre": "Foreign Matter", "limit": "None", "defecto": "None"}, {"nombre": "Insect Count", "limit": "2 per box", "defecto": ""}, {"nombre": "Larvae Count", "limit": "8 per kg", "defecto": ""}, {"nombre": "Whole and broken fruit", "limit": "<10%", "defecto": ""}]},
-        "Livemore Mix": {"columnas": 2, "descripcion": "Mixes de Livemore", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem / Stalks", "limit": "", "defecto": "0.00"}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Foreign Material ", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}]},
-        "Frambuesa": {"descripcion": "Frambuesa (2 columnas)", "columnas": 2, "parametros": [{"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Splits / Crumble", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}]},
-        "Arilos": {"descripcion": "Arilos (granada)", "columnas": 2, "parametros": [{"nombre": "Mold, Sun Damage", "defecto": "0.00"}, {"nombre": "Vegetal matter from fruits", "defecto": "0.00"}]},
-        "Palta": {"descripcion": "Palta (Avocado)", "columnas": 2, "parametros": [{"nombre": "Color Variation", "defecto": "0.00"}, {"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Pits", "defecto": ""}, {"nombre": "Mould, sun damage", "defecto": "0.00"}, {"nombre": "Overmatured and crushed", "defecto": ""}, {"nombre": "Broken and small pieces", "defecto": ""}, {"nombre": "Foreign Material", "defecto": "0.00"}, {"nombre": "Vegetal from fruit", "defecto": "0.00"}, {"nombre": "Insect Count", "defecto": "0.00"}]},
-        "Banana": {"descripcion": "Banana", "columnas": 2, "parametros": [{"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Splits", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}]},
-        "Dragon Fruit": {"descripcion": "Pitahaya / Dragon Fruit", "columnas": 2, "parametros": [{"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mould, sun damage", "defecto": "0.00"}, {"nombre": "Color Variation", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Broken / Small Pieces", "defecto": ""}, {"nombre": "Blocked", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}, {"nombre": "Foreign Matter", "defecto": "0.00"}]},
-        "Mango": {"descripcion": "Mango", "columnas": 2, "parametros": [{"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Blocked", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}]},
-        "Durazno": {"descripcion": "Durazno (Peach)", "columnas": 2, "parametros": [{"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Splits", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}]},
-        "Piña": {"descripcion": "Piña (Pineapple)", "columnas": 2, "parametros": [{"nombre": "Decay", "defecto": ""}, {"nombre": "Mechanical, insect, mold, sun damage", "defecto": ""}, {"nombre": "Color variation", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Small pieces / Splits", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": ""}, {"nombre": "Foreign Matter", "defecto": ""}]},
-        "Uva Inabata": {"columnas": 2, "descripcion": "", "parametros": [{"nombre": "Caliber <15", "limit": "", "defecto": "0.00"}, {"nombre": "Color Variation / Inmaturity", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Mold Damage", "limit": "", "defecto": "0.00"}, {"nombre": "Russet", "limit": "", "defecto": ""}, {"nombre": "Skin", "limit": "", "defecto": "0.00"}, {"nombre": "Insect Damage", "limit": "", "defecto": ""}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal from fruits", "limit": "", "defecto": "0.00"}, {"nombre": "Broken", "limit": "", "defecto": ""}, {"nombre": "Dehydration", "limit": "", "defecto": ""}, {"nombre": "Splits", "limit": "", "defecto": ""}]},
-        "VLM Arándano": {"columnas": 2, "descripcion": "Arándano (Blueberry)", "parametros": [{"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Mechanical, insect, mold, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": ""}, {"nombre": "Dehydration", "limit": "", "defecto": ""}, {"nombre": "Russet", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Matter", "limit": "", "defecto": "0.00"}]},
-        "VLM Cereza": {"columnas": 2, "descripcion": "Cereza (Cherry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Pits", "limit": "", "defecto": ""}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Foreign material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}]},
-        "VLM Frambuesa": {"columnas": 2, "descripcion": "Frambuesa", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal Material", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Uncolored", "limit": "", "defecto": ""}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Broken and Crumble", "limit": "", "defecto": ""}, {"nombre": "Damage caused by mold, sun, or insect", "limit": "", "defecto": "0.00"}]},
-        "VLM Frutilla": {"columnas": 2, "descripcion": "Frutilla (Strawberry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem / Stalks", "limit": "", "defecto": "0.00"}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Blocked", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}]},
-        "VLM Mix": {"columnas": 2, "descripcion": "Mix Great Value", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem /Stalks", "limit": "", "defecto": "0.00"}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Foreign Material ", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}]},
-        "VLM Mora": {"columnas": 2, "descripcion": "Mora (Blackberry)", "parametros": [{"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Mechanical, insect, mold, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Splits", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Matter", "limit": "", "defecto": "0.00"}]},
-        "WP Arándano": {"columnas": 2, "descripcion": "Arándano (Blueberry)", "parametros": [{"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Russet", "limit": "", "defecto": ""}, {"nombre": "Dehydration", "limit": "", "defecto": ""}, {"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / crushed", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Matter", "limit": "", "defecto": "0.00"}]},
-        "WP Arilos": {"columnas": 2, "descripcion": "Arilos (granada)", "parametros": [{"nombre": "Mold, Sun Damage", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal matter from fruits", "limit": "", "defecto": "0.00"}]},
-        "WP Banana": {"columnas": 2, "descripcion": "Banana", "parametros": [{"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Splits", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}]},
-        "WP Cereza": {"columnas": 2, "descripcion": "Cereza (Cherry)", "parametros": [{"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / crushed", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Matter", "limit": "", "defecto": "0.00"}]},
-        "WP Dragon Fruit": {"columnas": 2, "descripcion": "Pitahaya / Dragon Fruit", "parametros": [{"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Small Pieces", "limit": "", "defecto": ""}, {"nombre": "Blocked", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Matter", "limit": "", "defecto": "0.00"}]},
-        "WP Durazno": {"columnas": 2, "descripcion": "Durazno (Peach)", "parametros": [{"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Splits", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}]},
-        "WP Frambuesa": {"columnas": 2, "descripcion": "Frambuesa (2 columnas)", "parametros": [{"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Splits / Crumble", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}]},
-        "WP Frutilla": {"columnas": 2, "descripcion": "Frutilla (Strawberry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem / Stalks", "limit": "", "defecto": "0.00"}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Blocked", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}]},
-        "WP Mango": {"columnas": 2, "descripcion": "Mango", "parametros": [{"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Blocked", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}]},
-        "WP Mix": {"columnas": 2, "descripcion": "Mix de frutas y berries en general", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Mould, sun damage, Blemish", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken And Crumble", "limit": "", "defecto": ""}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal Material", "limit": "", "defecto": "0.00"}]},
-        "WP Palta": {"columnas": 2, "descripcion": "Palta (Avocado)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": "0.00"}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Pits", "limit": "", "defecto": ""}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured and crushed", "limit": "", "defecto": ""}, {"nombre": "Broken and small pieces", "limit": "", "defecto": ""}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal from fruit", "limit": "", "defecto": "0.00"}, {"nombre": "Insect Count", "limit": "", "defecto": "0.00"}]},
-        "WP Piña": {"columnas": 2, "descripcion": "Piña (Pineapple)", "parametros": [{"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Mechanical, insect, mold, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Small pieces / Splits", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Matter", "limit": "", "defecto": "0.00"}]},
-        "WW Arándano": {"columnas": 2, "descripcion": "Arándano (Blueberry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Out of Size <12 mm", "limit": "", "defecto": "0.00"}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / crushed", "limit": "", "defecto": ""}, {"nombre": "Broken Fruit", "limit": "", "defecto": ""}, {"nombre": "Dehydrate Fruit", "limit": "", "defecto": ""}, {"nombre": "Vegetal Material", "limit": "", "defecto": "0.00"}]},
-        "WW Cereza": {"columnas": 2, "descripcion": "Cereza (Cherry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Pits", "limit": "", "defecto": ""}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}]},
-        "WW Frambuesa": {"columnas": 2, "descripcion": "Frambuesa (2 columnas)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal Material", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Uncolored Fruit", "limit": "", "defecto": ""}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Broken and Crumble", "limit": "", "defecto": ""}, {"nombre": "Damage caused by mold, sun, or insect", "limit": "", "defecto": "0.00"}]},
-        "WW Frutilla": {"columnas": 2, "descripcion": "Frutilla (Strawberry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Damage caused by mold, mechanical action,\nor insect", "limit": "", "defecto": "0.00"}]},
-        "WW Mix": {"columnas": 2, "descripcion": "Mix de frutas y berries en general", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Mold, Sun Damage", "limit": "", "defecto": "0.00"}, {"nombre": "Damage caused by \nmechanical action, or insect", "limit": "", "defecto": "0.00"}, {"nombre": "Flat fruits", "limit": "", "defecto": ""}, {"nombre": "Overmature / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken and crumble", "limit": "", "defecto": ""}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal Material", "limit": "", "defecto": "0.00"}]},
-        "WW Mora": {"columnas": 2, "descripcion": "Mora (Blackberry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Vegetal Material", "defecto": "0.00"}, {"nombre": "Foreign Material", "defecto": "0.00"}, {"nombre": "Inmaturity", "defecto": ""}]}
-    }
-    config["quality_formats"] = fmt
-    save_config(config)
-
 if __name__ == "__main__":
-    inyectar_formatos_fuerza_bruta()
-
     root = tk.Tk()
     root.title("Generador de COA - Control de Calidad")
     
