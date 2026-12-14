@@ -1,21 +1,24 @@
 # COA-Generator
 
-Herramienta interna en Python/Tkinter para automatizar la generación de certificados de análisis (COA) a partir de packing lists PDF, plantillas `.docx` e ingreso de resultados microbiológicos.
+Herramienta interna en Python/Tkinter para generar certificados de análisis (COA) a partir de packing lists en PDF, plantillas `.docx` y resultados de microbiología y calidad.
 
-## Persistencia y compatibilidad
+## Requisitos
 
-El proyecto mantiene la compatibilidad con los archivos históricos existentes:
+```
+pip install pdfplumber python-docx openpyxl pillow
+```
 
-- `Historial_Microbiologia.xlsx`: historial microbiológico por formato.
-- `Registro_COAs.xlsx`: registro anual de COAs generados.
-- `session.json`: sesión de trabajo restaurable.
-- `config.json`: configuración editable de rutas, formatos y mapeos.
+Ejecutar con `python Generador_COA.py`.
 
-La modularización actual separa esos accesos en `coa_storage.py` sin cambiar los nombres ni la estructura de los archivos, para reducir riesgo de pérdida del historial. Además, antes de sobrescribir `config.json`, `Historial_Microbiologia.xlsx`, `Registro_COAs.xlsx` o `session.json`, se crea un backup rotativo en la carpeta `_backups/`.
-
-## Estructura actual
+## Estructura
 
 - `Generador_COA.py`: interfaz principal y lógica de generación.
-- `coa_formats.py`: formatos y mapeos por defecto.
-- `coa_storage.py`: carga/guardado de configuración, historial, registro y sesión.
-- `tests/test_storage.py`: pruebas automáticas de persistencia y compatibilidad de backups.
+- `coa_formats.py`: formatos microbiológicos y de calidad por defecto, y mapeos cliente/marca.
+- `coa_storage.py`: configuración, historiales, registro de COAs, sesión y backups rotativos.
+- `coa_template_match.py`: puntaje para autoselección de plantillas.
+- `tests/`: pruebas automáticas (`python -m pytest tests`).
+- `MEJORAS_PENDIENTES.md`: mejoras acordadas.
+
+## Archivos de trabajo (no se versionan)
+
+`config.json`, `session.json`, `Historial_Microbiologia.xlsx`, `Registro_COAs.xlsx`, `error_log.txt` y la carpeta `_backups/` se crean junto al programa y quedan fuera del repositorio (ver `.gitignore`). Antes de sobrescribir cualquiera de ellos se guarda un backup en `_backups/`.
