@@ -1606,7 +1606,7 @@ class COAGeneratorApp:
         templates = {}
         for root_dir, _, files in os.walk(folder):
             for f in files:
-                if f.lower().endswith(".docx") and not f.startswith("~$"):
+                if f.lower().endswith(".docx") and not f.startswith("~$") and not f.upper().startswith("COA_"):
                     rel = os.path.relpath(os.path.join(root_dir, f), folder)
                     templates[rel] = os.path.join(root_dir, f)
         return templates
@@ -1648,7 +1648,8 @@ class COAGeneratorApp:
         best_fname_score = -1
         for dirpath, _, files in os.walk(template_folder):
             for fname in files:
-                if not fname.lower().endswith(".docx"):
+                # ignorar temporales de Word y COAs ya generados que quedaron en la carpeta
+                if not fname.lower().endswith(".docx") or fname.startswith("~$") or fname.upper().startswith("COA_"):
                     continue
                 fpath      = os.path.join(dirpath, fname)
                 score      = score_template_candidate(producto, cliente, fpath, ignore)
@@ -2164,8 +2165,6 @@ class COAGeneratorApp:
     def _validar_antes_generar(self):
         """Chequea que todo esté listo. Devuelve lista de problemas, rechazos y campos vacíos."""
         problemas = []
-        if not self.output_folder.get() or not os.path.isdir(self.output_folder.get()):
-            problemas.append("\u26a0 Carpeta de destino no existe o no está configurada.")
             
         for prod, w in self.product_widgets.items():
             if w['path'] and not os.path.exists(w['path']):
@@ -2254,8 +2253,49 @@ class COAGeneratorApp:
 
         return problemas
 
+    def _asegurar_carpeta_destino(self):
+        """Verifica la carpeta de destino ANTES de generar. Devuelve True si se puede continuar."""
+        folder = self.output_folder.get().strip()
+        if not folder:
+            messagebox.showwarning("Carpeta de destino", "Elige la carpeta donde se guardarán los COAs.")
+            self.select_output_folder()
+            return bool(self.output_folder.get().strip()) and os.path.isdir(self.output_folder.get())
+        if not os.path.isdir(folder):
+            resp = messagebox.askyesnocancel(
+                "Carpeta de destino no existe",
+                f"La carpeta de destino no existe:\n\n{folder}\n\n"
+                "• Sí → crearla\n• No → elegir otra carpeta\n• Cancelar → no generar")
+            if resp is None:
+                return False
+            if resp:
+                try:
+                    os.makedirs(folder, exist_ok=True)
+                except OSError as e:
+                    messagebox.showerror("Carpeta de destino", f"No se pudo crear la carpeta:\n{e}")
+                    return False
+            else:
+                self.select_output_folder()
+                if not os.path.isdir(self.output_folder.get()):
+                    return False
+        # Guardar COAs dentro de la carpeta de plantillas hace que luego se confundan con plantillas
+        tpl = config.get("template_folder", "")
+        try:
+            dentro = bool(tpl) and os.path.commonpath(
+                [os.path.abspath(tpl), os.path.abspath(self.output_folder.get())]) == os.path.abspath(tpl)
+        except ValueError:   # unidades distintas en Windows
+            dentro = False
+        if dentro and not messagebox.askyesno(
+                "Carpeta de destino",
+                "La carpeta de destino está DENTRO de la carpeta de plantillas:\n\n"
+                f"{self.output_folder.get()}\n\n"
+                "Los COAs generados podrían mezclarse con las plantillas. ¿Generar ahí de todas formas?"):
+            return False
+        return True
+
     def generate_coas(self):
         if getattr(self, "_generando", False):
+            return
+        if not self._asegurar_carpeta_destino():
             return
         # Validar antes de empezar
         problemas = self._validar_antes_generar()

@@ -833,7 +833,7 @@ def fill_lot_table(doc, lot_data):
 
 
 def estilizar_nombre_archivo(embarque, po, producto):
-    producto_fmt = re.sub(r"[^a-zA-Z0-9]+", "_", producto.strip())[:40]
+    producto_fmt = re.sub(r"[^a-zA-Z0-9]+", "_", producto.strip())[:40].strip("_")
     po_clean     = re.sub(r'[^0-9A-Za-z]', '', str(po))
     
     # PARCHE 5: Solo agregar el tag PO si realmente existe un número válido
