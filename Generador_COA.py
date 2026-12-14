@@ -320,6 +320,12 @@ class COAGeneratorApp:
         if img_cfg: kw_cfg.update({"image": img_cfg, "compound": tk.LEFT})
 
         self.notebook.add(self.tab_gen, **kw_gen)
+        try:
+            from coa_nacional_ui import NacionalTab
+            self.tab_nacional = NacionalTab(self.notebook, root)
+            self.notebook.add(self.tab_nacional, text="  Nacional  ")
+        except Exception:
+            logging.error("No se pudo cargar la pestaña Nacional:\n" + traceback.format_exc())
         self.notebook.add(self.tab_config, **kw_cfg)
         
         # 3. Botón Acerca de (con estilo Burbuja Frutiger Aero)
