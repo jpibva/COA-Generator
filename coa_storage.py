@@ -92,11 +92,13 @@ def load_config(config_file=CONFIG_FILE):
                 for key in defaults:
                     if key not in data:
                         data[key] = defaults[key]
+                # Agregar formatos por defecto nuevos, salvo los que el usuario borró a propósito
+                borrados = set(data.get("formatos_borrados", []))
                 for fname, fdata in DEFAULT_MICRO_FORMATS.items():
-                    if fname not in data["micro_formats"]:
+                    if fname not in data["micro_formats"] and fname not in borrados:
                         data["micro_formats"][fname] = fdata
                 for fname, fdata in DEFAULT_QUALITY_FORMATS.items():
-                    if fname not in data["quality_formats"]:
+                    if fname not in data["quality_formats"] and fname not in borrados:
                         data["quality_formats"][fname] = fdata
                 if "client_map" not in data:
                     data["client_map"] = DEFAULT_CLIENT_MAP
@@ -117,6 +119,36 @@ def save_config(cfg, config_file=CONFIG_FILE):
 
 def normalize_product_name(nombre):
     return re.sub(r'\b\d+\s*(?:oz|g|kg|lb|ml|l)\b', '', nombre, flags=re.IGNORECASE).strip().lower()
+
+
+def load_coa_registry(base_dir=APP_DIR):
+    """Lee todas las hojas del registro como lista de dicts (más nuevo primero)."""
+    path = get_registro_path(base_dir)
+    filas = []
+    if not os.path.exists(path):
+        return filas
+    try:
+        import openpyxl
+
+        wb = openpyxl.load_workbook(path, read_only=True)
+        try:
+            for ws in wb.worksheets:
+                rows = ws.iter_rows(values_only=True)
+                headers = next(rows, None)
+                if not headers:
+                    continue
+                headers = [str(h or "") for h in headers]
+                for row in rows:
+                    if row and any(row):
+                        rec = dict(zip(headers, row))
+                        rec["_hoja"] = ws.title
+                        filas.append(rec)
+        finally:
+            wb.close()
+    except Exception as e:
+        logging.error(f"Error leyendo registro de COAs: {e}")
+    filas.reverse()
+    return filas
 
 
 def load_micro_history(history_file=MICRO_HISTORY):
@@ -246,6 +278,7 @@ def registrar_coa(filas, base_dir):
             "Lotes",
             "Cajas Totales",
             "Archivo Generado",
+            "Ruta Archivo",
         ]
         año_actual = str(datetime.now().year)
 
@@ -270,6 +303,12 @@ def registrar_coa(filas, base_dir):
             for cell in ws[1]:
                 cell.font = openpyxl.styles.Font(bold=True, color="FFFFFF")
                 cell.fill = openpyxl.styles.PatternFill("solid", fgColor="2F5496")
+
+        # Hojas antiguas (8 columnas): agregar el encabezado de la ruta si falta
+        if ws.cell(row=1, column=len(headers)).value in (None, ""):
+            c = ws.cell(row=1, column=len(headers), value=headers[-1])
+            c.font = openpyxl.styles.Font(bold=True, color="FFFFFF")
+            c.fill = openpyxl.styles.PatternFill("solid", fgColor="2F5496")
 
         for fila in filas:
             ws.append(fila)
@@ -303,3 +342,75 @@ def load_session_data(base_dir):
         with open(spath, "r", encoding="utf-8") as f:
             return json.load(f)
     return None
+
+
+# ============================================================
+# HISTORIAL DE CALIDAD (Historial_Calidad.json)
+# ============================================================
+
+def _norm_cliente(cliente):
+    return (cliente or "").lower().strip()
+
+
+def quality_history_key(cliente, producto, lotes):
+    """Clave = cliente + producto normalizado + combinación EXACTA de lotes (ordenada)."""
+    lotes_txt = ",".join(sorted({str(l).strip() for l in lotes if str(l).strip()}))
+    return f"{_norm_cliente(cliente)}|{normalize_product_name(producto)}|{lotes_txt}"
+
+
+def load_quality_history(history_file=QUALITY_HISTORY):
+    if not os.path.exists(history_file):
+        return {}
+    try:
+        with open(history_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        logging.error(f"Error cargando historial de calidad: {e}")
+        return {}
+
+
+def save_quality_record(cliente, producto, lotes, datos, history_file=QUALITY_HISTORY):
+    """Guarda formato, Brix/pH y defectos. Escritura atómica + backup rotativo."""
+    try:
+        history = load_quality_history(history_file)
+        key = quality_history_key(cliente, producto, lotes)
+        history[key] = {
+            "cliente": cliente,
+            "producto": producto,
+            "lotes": sorted({str(l).strip() for l in lotes if str(l).strip()}),
+            "fecha": datetime.now().strftime("%d/%m/%Y %H:%M"),
+            "formato": datos.get("formato", ""),
+            "brix_ph": datos.get("brix_ph", {}),
+            "defectos": datos.get("defectos", {}),
+        }
+        _ensure_parent_dir(history_file)
+        _create_backup(history_file)
+        tmp = history_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(history, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, history_file)
+    except Exception as e:
+        logging.error(f"Error guardando historial de calidad: {e}")
+
+
+def find_quality_matches(history, cliente, producto, lotes):
+    """
+    Devuelve (exacto, parciales). `exacto` es el registro con la misma combinación de
+    lotes para ese cliente+producto (o None). `parciales` son registros del mismo
+    cliente+producto que comparten al menos un lote, ordenados por lotes en común.
+    """
+    exacto = history.get(quality_history_key(cliente, producto, lotes))
+    cli, prod = _norm_cliente(cliente), normalize_product_name(producto)
+    lotes_set = {str(l).strip() for l in lotes}
+    parciales = []
+    for rec in history.values():
+        if rec is exacto:
+            continue
+        if _norm_cliente(rec.get("cliente")) != cli or normalize_product_name(rec.get("producto", "")) != prod:
+            continue
+        comunes = lotes_set & set(rec.get("lotes", []))
+        if comunes:
+            parciales.append((len(comunes), rec))
+    parciales.sort(key=lambda t: -t[0])
+    return exacto, [r for _, r in parciales]

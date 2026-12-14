@@ -19,7 +19,9 @@ import threading
 import unicodedata
 
 from coa_formats import DEFAULT_BRAND_MAP, DEFAULT_CLIENT_MAP
-from coa_template_match import score_template_candidate
+from coa_template_match import is_mix_text, score_template_candidate
+from coa_export import carpeta_embarque, docx_to_pdf
+from coa_busquedas import QualityHistoryDialog, ShipmentSearchDialog
 
 from coa_storage import (
     CONFIG_FILE,
@@ -28,6 +30,10 @@ from coa_storage import (
     MICRO_HISTORY,
     SESSION_FILE,
     _create_backup,
+    find_quality_matches,
+    load_coa_registry,
+    load_quality_history,
+    save_quality_record,
     get_registro_path as _storage_get_registro_path,
     load_config,
     load_micro_history,
@@ -42,7 +48,7 @@ from coa_storage import (
 # ============================================================
 # CONFIGURACIÓN
 # ============================================================
-APP_VERSION = "2.6"
+APP_VERSION = "2.7"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 config = load_config(CONFIG_FILE)
@@ -1575,6 +1581,8 @@ class MicroFormatEditor(tk.Toplevel):
         params = []
         for rv in self.param_rows:
             params.append({k: v.get() for k, v in rv.items()})
+        if name in config.get("formatos_borrados", []):
+            config["formatos_borrados"].remove(name)
         config["micro_formats"][name] = {
             "tipo":        self.tipo_var.get(),
             "descripcion": self.desc_var.get(),
@@ -1627,6 +1635,7 @@ class MicroFormatEditor(tk.Toplevel):
         name = self.listbox.get(sel[0])
         if messagebox.askyesno("Confirmar", f"Eliminar '{name}'?"):
             config["micro_formats"].pop(name, None)
+            config.setdefault("formatos_borrados", []).append(name)
             save_config(config)
             self._refresh_list()
 
@@ -1800,6 +1809,7 @@ class QualityFormatEditor(tk.Toplevel):
         name = self.listbox.get(sel[0])
         if messagebox.askyesno("Eliminar", f"Eliminar formato '{name}'?"):
             config["quality_formats"].pop(name, None)
+            config.setdefault("formatos_borrados", []).append(name)
             save_config(config)
             self._refresh_list()
 
@@ -1813,6 +1823,8 @@ class QualityFormatEditor(tk.Toplevel):
             p = {k: v.get() for k, v in rv.items()}
             if p["nombre"].strip():
                 params.append(p)
+        if name in config.get("formatos_borrados", []):
+            config["formatos_borrados"].remove(name)
         config["quality_formats"][name] = {
             "columnas":    int(self.cols_var.get()),
             "descripcion": self.desc_var.get(),
@@ -2551,6 +2563,18 @@ class COAGeneratorApp:
         
         btn_reg = self._crear_boton_icono(row6b, "Ver Registro", "registry.png", self.open_registro, emoji="📋")
         btn_reg.pack(side=tk.LEFT, padx=(0,6))
+        ttk.Button(row6b, text="🔎 Buscar Embarques", command=self.open_shipment_search).pack(side=tk.LEFT, padx=(0,12))
+
+        self.var_export_pdf = tk.BooleanVar(value=config.get("export_pdf", False))
+        self.var_subcarpeta = tk.BooleanVar(value=config.get("subcarpeta_embarque", False))
+        def _guardar_opciones():
+            config["export_pdf"] = self.var_export_pdf.get()
+            config["subcarpeta_embarque"] = self.var_subcarpeta.get()
+            save_config(config)
+        ttk.Checkbutton(row6b, text="Exportar también en PDF", variable=self.var_export_pdf,
+                        command=_guardar_opciones).pack(side=tk.LEFT, padx=(0,10))
+        ttk.Checkbutton(row6b, text="Agrupar en subcarpeta por embarque", variable=self.var_subcarpeta,
+                        command=_guardar_opciones).pack(side=tk.LEFT)
 
 
     def _show_step_25(self):
@@ -2559,13 +2583,34 @@ class COAGeneratorApp:
             self.s25.pack_forget()
         self.s25.pack(fill=tk.X, padx=10, pady=4, after=self.summary_text.master)
 
-    def _set_template_for_product(self, producto, path, auto=False):
+    def _cliente_actual(self):
+        return self.edit_cliente.get().strip() or self.all_data.get("general_info", {}).get("cliente", "")
+
+    def _learned_key(self, producto):
+        return f"{_fold(self._cliente_actual()).strip()}|{_normalizar_producto(producto)}"
+
+    def _learned_template(self, producto):
+        path = config.get("learned_templates", {}).get(self._learned_key(producto), "")
+        return path if path and os.path.exists(path) else ""
+
+    def _learn_template(self, producto, path):
+        """Recuerda Cliente + Producto -> Plantilla cuando el usuario la elige a mano."""
+        if not path or not self._cliente_actual():
+            return
+        learned = config.setdefault("learned_templates", {})
+        key = self._learned_key(producto)
+        if learned.get(key) != path:
+            learned[key] = path
+            save_config(config)
+
+    def _set_template_for_product(self, producto, path, auto=False, learn=False, origen=None):
         if not path:
             return
+        if learn:
+            self._learn_template(producto, path)
         carpeta = os.path.basename(os.path.dirname(path))
-        texto = (f"✔ Auto: {os.path.basename(path)}  —  📂 {carpeta}"
-                 if auto else
-                 f"{os.path.basename(path)}  —  📂 {carpeta}")
+        prefijo = {"aprendida": "✔ Aprendida: ", "auto": "✔ Auto: "}.get(origen or ("auto" if auto else ""), "")
+        texto = f"{prefijo}{os.path.basename(path)}  —  📂 {carpeta}"
         self.product_widgets[producto]['path'] = path
         self.product_widgets[producto]['label_var'].set(texto)
         self.product_widgets[producto]['button'].configure(style="Success.TButton")
@@ -2633,6 +2678,12 @@ class COAGeneratorApp:
         ttk.Button(fmt_f, text="Editar Formatos de Calidad",
                    command=lambda: QualityFormatEditor(self.root)).grid(
             row=1, column=1, sticky=tk.W, padx=10)
+        ttk.Label(fmt_f, text="Plantillas aprendidas:",
+                  font=("Segoe UI", 9, "bold"), foreground="#2A4A6B").grid(
+            row=2, column=0, sticky=tk.W, pady=5)
+        ttk.Button(fmt_f, text="Ver / Olvidar aprendizajes",
+                   command=self._open_learned_templates).grid(
+            row=2, column=1, sticky=tk.W, padx=10)
         ttk.Separator(outer, orient="horizontal").pack(fill=tk.X, pady=12)
 
         
@@ -3038,7 +3089,7 @@ class COAGeneratorApp:
         save_config(config)
 
     def open_output_folder(self):
-        folder = self.output_folder.get()
+        folder = getattr(self, "_last_output_dir", "") or self.output_folder.get()
         if not folder: return
         try:
             if sys.platform == "win32":    os.startfile(folder)
@@ -3192,6 +3243,42 @@ class COAGeneratorApp:
         self._refresh_nav()
 
 
+    def open_shipment_search(self):
+        registros = load_coa_registry(APP_DIR)
+        if not registros:
+            messagebox.showinfo("Buscar Embarques", "Aún no hay COAs registrados.")
+            return
+        ShipmentSearchDialog(self.root, registros,
+                             self.output_folder.get() or config.get("output_folder", ""),
+                             self._open_file_path)
+
+    def _open_learned_templates(self):
+        """Ver y olvidar las plantillas aprendidas (Cliente + Producto -> Plantilla)."""
+        win = tk.Toplevel(self.root)
+        win.title("Plantillas aprendidas")
+        win.geometry("760x360")
+        win.transient(self.root)
+        lb = tk.Listbox(win, font=("Consolas", 9))
+        lb.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        def _refresh():
+            lb.delete(0, tk.END)
+            for k, v in sorted(config.get("learned_templates", {}).items()):
+                cli, prod = (k.split("|", 1) + [""])[:2]
+                lb.insert(tk.END, f"{cli}  |  {prod}  →  {os.path.basename(v)}")
+        def _olvidar():
+            sel = lb.curselection()
+            if not sel:
+                return
+            key = sorted(config.get("learned_templates", {}))[sel[0]]
+            config["learned_templates"].pop(key, None)
+            save_config(config)
+            _refresh()
+        bf = ttk.Frame(win)
+        bf.pack(fill=tk.X, padx=10, pady=(0, 10))
+        ttk.Button(bf, text="Cerrar", command=win.destroy).pack(side=tk.RIGHT)
+        ttk.Button(bf, text="Olvidar seleccionada", command=_olvidar).pack(side=tk.RIGHT, padx=6)
+        _refresh()
+
     def open_registro(self):
         path = get_registro_path()
         if not os.path.exists(path):
@@ -3286,6 +3373,8 @@ class COAGeneratorApp:
             self._show_step_25()
             for prod in productos:
                 self.add_product_widget(prod)
+            if seleccion is None:
+                self._precargar_calidad()
             omitidos = len(todos) - len(productos)
             extra = f" ({omitidos} omitido(s))" if omitidos else ""
             self.status_label['text']     = f"{len(productos)} producto(s) cargado(s){extra}. Asigne plantillas."
@@ -3359,6 +3448,10 @@ class COAGeneratorApp:
             fmt_combo.pack(side=tk.LEFT, padx=(0,8))
             
             self._crear_boton_icono(row_fmt, "Cargar campos", "load.png", lambda p=prod: self._build_quality_fields(p), style="Small.TButton", size=(14,14), emoji="🔄").pack(side=tk.LEFT)
+            ttk.Button(row_fmt, text="🔍 Historial Calidad", style="Small.TButton",
+                       command=lambda p=prod: self._abrir_historial_calidad(p)).pack(side=tk.LEFT, padx=(6,0))
+            sep._hist_label = ttk.Label(row_fmt, text="", font=("Segoe UI", 8, "italic"))
+            sep._hist_label.pack(side=tk.LEFT, padx=(8,0))
 
             # Frame Defectos
             fields_frame = ttk.Frame(sep)
@@ -3380,21 +3473,6 @@ class COAGeneratorApp:
             f"Contenedor: {info.get('contenedor', 'No encontrado')}"
         )
         self.summary_text.config(state=tk.DISABLED)
-
-    @staticmethod
-    def _es_mix(producto):
-        """Devuelve True si el nombre del producto indica que es un mix."""
-        p = producto.lower()
-        # Palabras clave directas de mix
-        mix_words = ["mix", "blend", "medley", "mixed", "assorted",
-                     "variety", "tropical", "berry blend", "fruit blend"]
-        if any(w in p for w in mix_words):
-            return True
-        # Dos o más frutas separadas por conectores
-        conectores = [" & ", " and ", " + ", " con ", " / ", " with "]
-        if any(c in p for c in conectores):
-            return True
-        return False
 
     def _get_available_templates(self):
         """Retorna un diccionario {nombre_relativo: ruta_completa} de los templates .docx."""
@@ -3419,7 +3497,7 @@ class COAGeneratorApp:
         prod_lower = producto.lower()
 
         # ── Caso Mix: buscar Template_Mix en carpeta del cliente ─────────
-        if self._es_mix(producto):
+        if is_mix_text(producto):
             cliente_words = [w for w in re.split(r"[\s\-_/]+", cliente)
                              if len(w) > 2]
             for dirpath, _, files in os.walk(template_folder):
@@ -3491,7 +3569,7 @@ class COAGeneratorApp:
             combo_var = tk.StringVar(value="-- Seleccionar Plantilla --")
             combo = ttk.Combobox(top_row, textvariable=combo_var, values=list(tmps.keys()), state="readonly", width=28)
             combo.pack(side=tk.LEFT, padx=(0, 6))
-            combo.bind("<<ComboboxSelected>>", lambda e, p=producto, t=tmps, cv=combo_var: self._set_template_for_product(p, t[cv.get()]))
+            combo.bind("<<ComboboxSelected>>", lambda e, p=producto, t=tmps, cv=combo_var: self._set_template_for_product(p, t[cv.get()], learn=True))
         
         lv = tk.StringVar(value="Buscando plantilla...")
         lbl = ttk.Label(top_row, textvariable=lv, font=("Segoe UI", 9, "bold"))
@@ -3517,10 +3595,12 @@ class COAGeneratorApp:
             texto_resumen = f"📦 Lotes: {', '.join(lotes_unicos)}  |  📅 Fechas: {', '.join(fechas_unicas)}  |  📊 Total: {int(total_cajas)} cajas"
             ttk.Label(prod_container, text=texto_resumen, font=("Segoe UI", 8, "italic")).pack(anchor=tk.W, padx=5, pady=(2, 0))
 
-        # Intentar auto-detectar template
-        auto_path = self._find_template_auto(producto)
+        # 1. Plantilla aprendida (elegida antes a mano para este cliente+producto)
+        # 2. Autodetección por puntaje
+        learned = self._learned_template(producto)
+        auto_path = learned or self._find_template_auto(producto)
         if auto_path:
-            self._set_template_for_product(producto, auto_path, auto=True)
+            self._set_template_for_product(producto, auto_path, origen="aprendida" if learned else "auto")
         else:
             lv.set("Ninguna plantilla seleccionada.")
 
@@ -3543,6 +3623,44 @@ class COAGeneratorApp:
         sel = getattr(self, "selected_products", None)
         return [p for p in todos if p in sel] if sel else todos
 
+    def _lotes_base(self, producto):
+        """Lotes base (sin sufijo -N) del producto, en el orden del PDF."""
+        lotes = []
+        for p in self.all_data.get("products", []):
+            if p["producto"] == producto:
+                base = p["lote"].split("-")[0]
+                if base not in lotes:
+                    lotes.append(base)
+        return lotes
+
+    def _precargar_calidad(self):
+        """Precarga calidad SOLO si coincide la misma combinación exacta de lotes."""
+        history = load_quality_history()
+        if not history:
+            return
+        cliente = self._cliente_actual()
+        for prod in self.quality_formato:
+            exacto, parciales = find_quality_matches(history, cliente, prod, self._lotes_base(prod))
+            label = getattr(self._quality_frames.get(prod), "_hist_label", None)
+            if exacto:
+                self._aplicar_calidad(prod, exacto)
+                msg, color = f"✔ Precargado del historial ({exacto.get('fecha', '')})", "green"
+            elif parciales:
+                msg, color = f"ℹ {len(parciales)} registro(s) con lotes en común — revisa 🔍 Historial", "#B9770E"
+            else:
+                continue
+            if label is not None:
+                label.config(text=msg, foreground=color)
+
+    def _abrir_historial_calidad(self, producto):
+        history = load_quality_history()
+        if not history:
+            messagebox.showinfo("Historial de Calidad", "Aún no hay registros de calidad guardados.\n"
+                                "Se guardan automáticamente al generar COAs.")
+            return
+        QualityHistoryDialog(self.root, history, producto, self._lotes_base(producto),
+                             on_load=lambda rec, p=producto: (self._aplicar_calidad(p, rec), self._refresh_nav()))
+
     def _productos_con_plantilla(self):
         return {p for p, w in self.product_widgets.items() if w.get('path')}
 
@@ -3553,7 +3671,7 @@ class COAGeneratorApp:
             initialdir=config.get("template_folder", "")
         )
         if path:
-            self._set_template_for_product(producto, path)
+            self._set_template_for_product(producto, path, learn=True)
 
     def _preview_template(self, producto):
         """Abre directamente la plantilla Word asignada al producto."""
@@ -4044,7 +4162,12 @@ class COAGeneratorApp:
             generated_files       = 0
             generated_files_paths = []
             registro_filas        = []
+            errores_pdf           = []
             fecha_gen             = datetime.now().strftime("%d/%m/%Y %H:%M")
+            calidad_snapshot      = self._snapshot_calidad()
+            carpeta_salida        = self.output_folder.get()
+            if self.var_subcarpeta.get():
+                carpeta_salida = carpeta_embarque(carpeta_salida, embarque, cliente_actual)
 
             for producto, widgets in self.product_widgets.items():
                 template_path = widgets['path']
@@ -4173,7 +4296,7 @@ class COAGeneratorApp:
                             save_micro_history_record(cliente_actual, producto, lote, lote_data, fmt_nombre)
 
                 filename    = estilizar_nombre_archivo(embarque, general_info.get('po', 'S_PO'), producto)
-                output_path = os.path.join(self.output_folder.get(), filename)
+                output_path = os.path.join(carpeta_salida, filename)
                 guardado = False
                 while not guardado:
                     try:
@@ -4188,6 +4311,16 @@ class COAGeneratorApp:
                             raise Exception(f"Generación cancelada por el usuario (archivo {filename} abierto).")
                 generated_files += 1
                 generated_files_paths.append(output_path)
+                if self.var_export_pdf.get():
+                    self.status_label['text'] = f"Convirtiendo a PDF: {filename}..."
+                    self.root.update_idletasks()
+                    try:
+                        docx_to_pdf(output_path)
+                    except Exception as e:
+                        logging.error(f"PDF {filename}: {e}")
+                        errores_pdf.append(f"{filename}: {e}")
+                if producto in calidad_snapshot:
+                    save_quality_record(cliente_actual, producto, final_lotes, calidad_snapshot[producto])
                 # Actualizar barra de progreso
                 pct = int(generated_files / max(len(self._productos_con_plantilla()), 1) * 100)
                 self.progress_bar['value'] = pct
@@ -4196,7 +4329,7 @@ class COAGeneratorApp:
                 registro_filas.append([
                     fecha_gen, embarque, cliente_actual,
                     general_info.get('po', ''), producto,
-                    ", ".join(final_lotes), int(suma_cajas), filename
+                    ", ".join(final_lotes), int(suma_cajas), filename, output_path
                 ])
 
             if generated_files > 0:
@@ -4206,6 +4339,10 @@ class COAGeneratorApp:
                 self.root.after(1200, lambda: self.progress_bar.pack_forget())
                 self.status_label['text'] = f"¡Proceso completado! Se generaron {generated_files} COA(s)."
                 self.open_folder_button.pack(side=tk.RIGHT, padx=5)
+                self._last_output_dir = carpeta_salida
+                if errores_pdf:
+                    messagebox.showwarning("Exportación a PDF",
+                        "Los .docx se generaron, pero no se pudo crear el PDF de:\n\n" + "\n".join(errores_pdf[:5]))
                 self.last_generated_files = list(generated_files_paths)
                 self.last_generated_file  = generated_files_paths[-1]
                 self.open_file_button.pack(side=tk.RIGHT, padx=5)
