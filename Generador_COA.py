@@ -13,6 +13,7 @@ import os
 import re
 import logging
 import traceback
+import getpass
 import subprocess
 import sys
 from datetime import datetime
@@ -34,7 +35,7 @@ from coa_pdf import (  # noqa: F401
 )
 from coa_detect import (  # noqa: F401
     CAMERICAN_QUALITY_OPTION, QUALITY_KEYWORDS, _detect_micro_format, _detect_quality_format,
-    _fold, _normalizar_producto, _resolve_format_name,
+    _fold, _normalizar_producto, canonical_client, _resolve_format_name,
     is_camerican, is_livemore, is_organic, is_special_customer,
 )
 from coa_docx import (  # noqa: F401
@@ -648,7 +649,7 @@ class COAGeneratorApp:
         return self.edit_cliente.get().strip() or self.all_data.get("general_info", {}).get("cliente", "")
 
     def _learned_key(self, producto):
-        return f"{_fold(self._cliente_actual()).strip()}|{_normalizar_producto(producto)}"
+        return f"{_fold(canonical_client(self._cliente_actual())).strip()}|{_normalizar_producto(producto)}"
 
     def _learned_template(self, producto):
         path = config.get("learned_templates", {}).get(self._learned_key(producto), "")
@@ -850,6 +851,49 @@ class COAGeneratorApp:
 
         _make_panel(0, "  Clientes", "client_map", DEFAULT_CLIENT_MAP)
         _make_panel(1, "  Marcas en Producto", "brand_map", DEFAULT_BRAND_MAP)
+        self._build_alias_panel(outer)
+
+    def _build_alias_panel(self, outer):
+        """Alias de clientes: distintos nombres del PL que son el mismo cliente para los historiales."""
+        lf = ttk.LabelFrame(outer, text="  Alias de clientes (unifican historiales y plantillas aprendidas)", padding=(10, 8))
+        lf.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(10, 0))
+        ttk.Label(lf, text="Nombre en el PL (o inicio del nombre)", font=("Segoe UI", 8, "bold"),
+                  foreground="#255F96").grid(row=0, column=0, sticky=tk.W, padx=4)
+        ttk.Label(lf, text="Cliente canónico", font=("Segoe UI", 8, "bold"),
+                  foreground="#255F96").grid(row=0, column=1, sticky=tk.W, padx=4)
+        rows_f = ttk.Frame(lf)
+        rows_f.grid(row=1, column=0, columnspan=3, sticky="ew")
+        filas = []
+
+        def _add(alias="", canonico=""):
+            r = len(filas)
+            av, cv = tk.StringVar(value=alias), tk.StringVar(value=canonico)
+            widgets = [ttk.Entry(rows_f, textvariable=av, width=34),
+                       ttk.Entry(rows_f, textvariable=cv, width=30)]
+            widgets[0].grid(row=r, column=0, padx=3, pady=2, sticky="ew")
+            widgets[1].grid(row=r, column=1, padx=3, pady=2, sticky="ew")
+            fila = [av, cv, widgets]
+            btn = ttk.Button(rows_f, text="x", width=2, command=lambda f=fila: _del(f))
+            btn.grid(row=r, column=2, padx=2)
+            widgets.append(btn)
+            filas.append(fila)
+
+        def _del(fila):
+            for w in fila[2]:
+                w.destroy()
+            filas.remove(fila)
+
+        def _save():
+            config["client_aliases"] = [{"alias": a.get().strip(), "canonico": c.get().strip()}
+                                        for a, c, _ in filas if a.get().strip() and c.get().strip()]
+            save_config(config)
+            self.config_status_label["text"] = "Alias guardados."
+            self.root.after(3000, lambda: self.config_status_label.config(text=""))
+
+        for e in config.get("client_aliases", []):
+            _add(e.get("alias", ""), e.get("canonico", ""))
+        ttk.Button(lf, text="+ Agregar", command=_add, style="Small.TButton").grid(row=2, column=0, sticky=tk.W, pady=(6, 2))
+        ttk.Button(lf, text="Guardar", command=_save, style="Small.TButton").grid(row=2, column=1, sticky=tk.W, pady=(6, 2))
 
     def _build_log_tab(self, parent):
         """Pestaña con el contenido del error_log.txt."""
@@ -1700,7 +1744,8 @@ class COAGeneratorApp:
             return
         cliente = self._cliente_actual()
         for prod in self.quality_formato:
-            exacto, parciales = find_quality_matches(history, cliente, prod, self._lotes_base(prod))
+            exacto, parciales = find_quality_matches(history, cliente, prod, self._lotes_base(prod),
+                                                     normalizar_cliente=canonical_client)
             label = getattr(self._quality_frames.get(prod), "_hist_label", None)
             if exacto:
                 self._aplicar_calidad(prod, exacto)
@@ -2072,10 +2117,13 @@ class COAGeneratorApp:
                else _detect_micro_format(cliente_actual, p)
             for p in self.product_widgets
         }
-        micro_history = load_micro_history()
+        # Historial con clientes unificados por alias (registros antiguos con otro nombre también calzan)
+        micro_history = {}
+        for (cli, prod, lote), rec in load_micro_history().items():
+            micro_history.setdefault((canonical_client(cli).lower().strip(), prod, lote), rec)
         dialogo = MicrobiologyInputDialog(
             self.root, self._productos_lotes, productos_formatos,
-            cliente_actual, micro_history,
+            canonical_client(cliente_actual), micro_history,
             existing_results=self._micro_results,   # conserva lo ya digitado o restaurado
         )
         self.root.wait_window(dialogo)
@@ -2223,6 +2271,10 @@ class COAGeneratorApp:
             generated_files_paths = []
             registro_filas        = []
             errores_pdf           = []
+            try:
+                usuario = getpass.getuser()
+            except Exception:
+                usuario = os.environ.get("USERNAME", "")
             fecha_gen             = datetime.now().strftime("%d/%m/%Y %H:%M")
             calidad_snapshot      = self._snapshot_calidad()
             carpeta_salida        = self.output_folder.get()
@@ -2353,7 +2405,7 @@ class COAGeneratorApp:
                     for lote in final_lotes:
                         lote_data = micro_per_lote.get(lote, {})
                         if any(lote_data.values()):
-                            save_micro_history_record(cliente_actual, producto, lote, lote_data, fmt_nombre)
+                            save_micro_history_record(canonical_client(cliente_actual), producto, lote, lote_data, fmt_nombre)
 
                 filename    = estilizar_nombre_archivo(embarque, general_info.get('po', 'S_PO'), producto)
                 output_path = os.path.join(carpeta_salida, filename)
@@ -2380,7 +2432,7 @@ class COAGeneratorApp:
                         logging.error(f"PDF {filename}: {e}")
                         errores_pdf.append(f"{filename}: {e}")
                 if producto in calidad_snapshot:
-                    save_quality_record(cliente_actual, producto, final_lotes, calidad_snapshot[producto])
+                    save_quality_record(canonical_client(cliente_actual), producto, final_lotes, calidad_snapshot[producto])
                 # Actualizar barra de progreso
                 pct = int(generated_files / max(len(self._productos_con_plantilla()), 1) * 100)
                 self.progress_bar['value'] = pct
@@ -2389,7 +2441,8 @@ class COAGeneratorApp:
                 registro_filas.append([
                     fecha_gen, embarque, cliente_actual,
                     general_info.get('po', ''), producto,
-                    ", ".join(final_lotes), int(suma_cajas), filename, output_path
+                    ", ".join(final_lotes), int(suma_cajas), filename, output_path,
+                    usuario, os.path.basename(template_path), APP_VERSION,
                 ])
 
             if generated_files > 0:

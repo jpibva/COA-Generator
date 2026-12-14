@@ -51,3 +51,27 @@ class FormatoCalidadTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(g is None, "Generador_COA no importable en este entorno")
+class AliasTests(unittest.TestCase):
+    def setUp(self):
+        self._prev = g.config.get("client_aliases")
+        g.config["client_aliases"] = [{"alias": "woodland partners", "canonico": "Woodland Partners"},
+                                      {"alias": "WP Foods", "canonico": "Woodland Partners"}]
+
+    def tearDown(self):
+        g.config["client_aliases"] = self._prev or []
+
+    def test_alias(self):
+        self.assertEqual(g.canonical_client("WOODLAND PARTNERS, LLC"), "Woodland Partners")
+        self.assertEqual(g.canonical_client("wp foods"), "Woodland Partners")
+        self.assertEqual(g.canonical_client("Woodlands Inc"), "Woodlands Inc")
+
+    def test_historial_calidad_con_alias(self):
+        from coa_storage import find_quality_matches
+        h = {"k": {"cliente": "Woodland Partners LLC", "producto": "IQF Strawberries", "lotes": ["1", "2"],
+                   "fecha": "01/01/2026 10:00", "brix_ph": {}, "defectos": {}}}
+        exacto, _ = find_quality_matches(h, "WP Foods", "IQF Strawberries", ["2", "1"],
+                                         normalizar_cliente=g.canonical_client)
+        self.assertIsNotNone(exacto)

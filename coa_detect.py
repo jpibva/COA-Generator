@@ -167,3 +167,28 @@ def _detect_quality_format(producto, cliente=""):
 
     quality_keys = list(config.get('quality_formats', {}).keys())
     return quality_keys[0] if quality_keys else ''
+
+
+
+# ============================================================
+# ALIAS DE CLIENTES
+# ============================================================
+
+def _clave_cliente(nombre):
+    return " ".join("".join(ch if ch.isalnum() else " " for ch in _fold(nombre)).split())
+
+
+def canonical_client(nombre):
+    """
+    Nombre canónico del cliente según la tabla de alias de Configuración.
+    Se usa para las claves de historiales y plantillas aprendidas; el COA sigue
+    mostrando el nombre que trae el packing list.
+    """
+    clave = _clave_cliente(nombre)
+    if not clave:
+        return nombre or ""
+    for entry in config.get("client_aliases", []):
+        alias = _clave_cliente(entry.get("alias", ""))
+        if alias and (clave == alias or clave.startswith(alias + " ")):
+            return entry.get("canonico", "").strip() or nombre
+    return nombre

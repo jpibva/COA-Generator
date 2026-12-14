@@ -151,11 +151,12 @@ class QualityHistoryDialog(_BuscadorBase):
 class ShipmentSearchDialog(_BuscadorBase):
     """Busca en Registro_COAs.xlsx y abre el .docx/.pdf generado con doble clic."""
 
-    COLS = ("Fecha Generación", "Embarque", "Cliente", "PO", "Producto", "Lotes", "Cajas Totales", "Archivo Generado")
+    COLS = ("Fecha Generación", "Embarque", "Cliente", "PO", "Producto", "Lotes", "Cajas Totales",
+            "Archivo Generado", "Usuario")
 
     def __init__(self, parent, registros, carpeta_salida, abrir_archivo):
         super().__init__(parent, "Buscar Embarques / COAs emitidos", self.COLS,
-                         (115, 85, 150, 80, 230, 140, 70, 260), geometry="1180x480")
+                         (115, 85, 150, 80, 230, 140, 70, 240, 80), geometry="1240x480")
         self.carpeta_salida = carpeta_salida
         self.abrir_archivo = abrir_archivo
         ttk.Button(self.btns, text="📄 Abrir .docx", command=lambda: self._abrir(".docx")).pack(side=tk.RIGHT, padx=6)

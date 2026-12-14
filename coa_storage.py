@@ -279,6 +279,9 @@ def registrar_coa(filas, base_dir):
             "Cajas Totales",
             "Archivo Generado",
             "Ruta Archivo",
+            "Usuario",
+            "Plantilla",
+            "Versión",
         ]
         año_actual = str(datetime.now().year)
 
@@ -304,11 +307,12 @@ def registrar_coa(filas, base_dir):
                 cell.font = openpyxl.styles.Font(bold=True, color="FFFFFF")
                 cell.fill = openpyxl.styles.PatternFill("solid", fgColor="2F5496")
 
-        # Hojas antiguas (8 columnas): agregar el encabezado de la ruta si falta
-        if ws.cell(row=1, column=len(headers)).value in (None, ""):
-            c = ws.cell(row=1, column=len(headers), value=headers[-1])
-            c.font = openpyxl.styles.Font(bold=True, color="FFFFFF")
-            c.fill = openpyxl.styles.PatternFill("solid", fgColor="2F5496")
+        # Hojas antiguas: agregar los encabezados nuevos que falten
+        for col, titulo in enumerate(headers, start=1):
+            if ws.cell(row=1, column=col).value in (None, ""):
+                c = ws.cell(row=1, column=col, value=titulo)
+                c.font = openpyxl.styles.Font(bold=True, color="FFFFFF")
+                c.fill = openpyxl.styles.PatternFill("solid", fgColor="2F5496")
 
         for fila in filas:
             ws.append(fila)
@@ -394,23 +398,32 @@ def save_quality_record(cliente, producto, lotes, datos, history_file=QUALITY_HI
         logging.error(f"Error guardando historial de calidad: {e}")
 
 
-def find_quality_matches(history, cliente, producto, lotes):
+def find_quality_matches(history, cliente, producto, lotes, normalizar_cliente=None):
     """
-    Devuelve (exacto, parciales). `exacto` es el registro con la misma combinación de
-    lotes para ese cliente+producto (o None). `parciales` son registros del mismo
-    cliente+producto que comparten al menos un lote, ordenados por lotes en común.
+    Devuelve (exacto, parciales). `exacto` es el registro más reciente con la misma
+    combinación de lotes para ese cliente+producto (o None). `parciales` son registros
+    del mismo cliente+producto que comparten al menos un lote, ordenados por lotes en común.
+    `normalizar_cliente` permite unificar alias ("Woodland Partners LLC" = "Woodland Partners").
     """
-    exacto = history.get(quality_history_key(cliente, producto, lotes))
-    cli, prod = _norm_cliente(cliente), normalize_product_name(producto)
-    lotes_set = {str(l).strip() for l in lotes}
-    parciales = []
+    norm = (lambda c: _norm_cliente(normalizar_cliente(c))) if normalizar_cliente else _norm_cliente
+    cli, prod = norm(cliente), normalize_product_name(producto)
+    lotes_set = {str(l).strip() for l in lotes if str(l).strip()}
+    exactos, parciales = [], []
     for rec in history.values():
-        if rec is exacto:
+        if norm(rec.get("cliente")) != cli or normalize_product_name(rec.get("producto", "")) != prod:
             continue
-        if _norm_cliente(rec.get("cliente")) != cli or normalize_product_name(rec.get("producto", "")) != prod:
-            continue
-        comunes = lotes_set & set(rec.get("lotes", []))
-        if comunes:
-            parciales.append((len(comunes), rec))
+        rec_lotes = set(rec.get("lotes", []))
+        if rec_lotes == lotes_set:
+            exactos.append(rec)
+        elif lotes_set & rec_lotes:
+            parciales.append((len(lotes_set & rec_lotes), rec))
     parciales.sort(key=lambda t: -t[0])
+    exacto = max(exactos, key=lambda r: _fecha_orden(r.get("fecha", ""))) if exactos else None
     return exacto, [r for _, r in parciales]
+
+
+def _fecha_orden(txt):
+    try:
+        return datetime.strptime(txt, "%d/%m/%Y %H:%M")
+    except (TypeError, ValueError):
+        return datetime.min
