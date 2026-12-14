@@ -187,9 +187,9 @@ function guardarProducto(p) {
   const mats = n ? sh.getRange(2, 1, n, 1).getValues().map(r => _txt(r[0])) : [];
   let fila = mats.indexOf(String(p['N° Material'])) + 2;
   if (fila < 2) {
-    fila = sh.getLastRow() + 1;
-    const formula = sh.getRange(2, 3).getFormulaR1C1();   // "Total Lotes Registrados"
-    if (formula) sh.getRange(fila, 3).setFormulaR1C1(formula);
+    // Fila nueva bajo el último material. "Total Lotes Registrados" (col C) es una fórmula
+    // MAP en C2 que se extiende sola: no se escribe nada ahí.
+    fila = mats.filter(String).length + 2;
   }
   head.forEach((col, i) => {
     if (col === 'Total Lotes Registrados' || !(col in p)) return;

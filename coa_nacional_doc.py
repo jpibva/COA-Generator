@@ -16,7 +16,7 @@ from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Cm, Pt, RGBColor
+from docx.shared import Cm, Pt
 
 PESTICIDAS_DEFECTO = "Residuos químicos cumplen con el LMR exigido por el mercado de destino."
 PESTICIDAS_ORGANICO = "Producto libre de residuos químicos."
