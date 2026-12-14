@@ -1,0 +1,11 @@
+# Archivos de trabajo generados por la app (no versionar)
+config.json
+session.json
+error_log.txt
+Historial_Microbiologia*.xlsx
+Historial_Calidad.json
+Registro_COAs*.xlsx
+_backups/
+__pycache__/
+*.pyc
+~$*

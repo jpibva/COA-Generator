@@ -1,7 +1,6 @@
 import os
 import re
 import copy
-import unicodedata
 import pdfplumber
 import logging
 import traceback
@@ -15,6 +14,8 @@ from tkinter import ttk, filedialog, messagebox
 import subprocess
 import sys
 from datetime import datetime
+from PIL import Image, ImageTk
+import threading
 
 from coa_formats import DEFAULT_BRAND_MAP, DEFAULT_CLIENT_MAP
 from coa_template_match import score_template_candidate
@@ -23,9 +24,7 @@ from coa_storage import (
     CONFIG_FILE,
     COA_REGISTRY,
     MICRO_HISTORY,
-    MICRO_AUDIT_FILE,
     SESSION_FILE,
-    append_micro_audit_rows as _storage_append_micro_audit_rows,
     get_registro_path as _storage_get_registro_path,
     load_config,
     load_micro_history,
@@ -74,11 +73,6 @@ def get_registro_path():
 
 def registrar_coa(filas):
     return _storage_registrar_coa(filas, APP_DIR)
-
-
-def append_micro_audit_rows(rows):
-    audit_file = config.get("micro_module", {}).get("audit_file", MICRO_AUDIT_FILE)
-    return _storage_append_micro_audit_rows(rows, audit_file=audit_file)
 
 # ============================================================
 # TIPOS DE TABLA MICRO
@@ -540,17 +534,18 @@ def replace_pesticide_text(doc, producto):
 
 def register_arrow_nav(widget_list):
     """
-    Registra navegación con flechas arriba/abajo/izq/der para una lista de Entry widgets.
-    - Arriba/Abajo: saltan al entry anterior/siguiente
-    - Izquierda al borde izquierdo: salta al entry anterior
-    - Derecha al borde derecho: salta al entry siguiente
-    - Enter/Tab: avanza al siguiente
+    Registra navegación fluida entre cajas de texto.
+    - Flecha Abajo / Enter / Tab: Avanza a la siguiente celda de texto.
+    - Flecha Arriba / Shift+Tab: Retrocede a la celda de texto anterior.
+    - Flecha Izquierda/Derecha: Salta de celda al llegar al borde del texto.
     """
     def _go(idx, delta):
+        if not widget_list: return
         target = (idx + delta) % len(widget_list)
         w = widget_list[target]
         w.focus_set()
         try:
+            w.select_range(0, tk.END) # Auto-seleccionar texto al enfocar
             w.icursor(tk.END if delta > 0 else tk.END)
         except Exception:
             pass
@@ -559,24 +554,37 @@ def register_arrow_nav(widget_list):
         def _make(idx):
             def _key(e):
                 keysym = e.keysym
+                
+                # Manejo de Tab y Shift+Tab
+                if keysym in ("Tab", "ISO_Left_Tab"):
+                    is_shift = bool(e.state & 0x0001) or keysym == "ISO_Left_Tab"
+                    _go(idx, -1 if is_shift else 1)
+                    return "break" # Detener el comportamiento torpe por defecto de Tkinter
+                
+                # Manejo de Flecha Arriba
                 if keysym == "Up":
-                    _go(idx, -1); return "break"
-                if keysym == "Down" or keysym == "Return":
-                    _go(idx, 1); return "break"
+                    _go(idx, -1)
+                    return "break"
+                    
+                # Manejo de Flecha Abajo o Enter
+                if keysym in ("Down", "Return"):
+                    _go(idx, 1)
+                    return "break"
+                    
+                # Navegación con bordes para Izquierda / Derecha
                 if keysym == "Left":
                     try:
-                        cur = widget_list[idx].index(tk.INSERT)
-                        if cur == 0:
-                            _go(idx, -1); return "break"
+                        if widget_list[idx].index(tk.INSERT) == 0:
+                            _go(idx, -1)
+                            return "break"
                     except Exception:
                         pass
                 if keysym == "Right":
                     try:
                         w2 = widget_list[idx]
-                        cur = w2.index(tk.INSERT)
-                        end = len(w2.get())
-                        if cur >= end:
-                            _go(idx, 1); return "break"
+                        if w2.index(tk.INSERT) >= len(w2.get()):
+                            _go(idx, 1)
+                            return "break"
                     except Exception:
                         pass
             return _key
@@ -615,32 +623,32 @@ def _parse_limit_value(txt):
     return None, None
 
 def read_camerican_defect_structure(doc):
-    """
-    Lee la tabla DEFECTS LIMIT del template Camerican.
-    Retorna:
-      - frutas: lista de nombres de frutas (columnas de resultados)
-      - params: lista de nombres de parámetros (filas)
-      - result_col_start: índice de la primera columna de resultados
-      - defaults: dict {param: {fruta: valor_default}} leído de las celdas de resultado
-      - limits: dict {param: {fruta: (valor_num, tipo)}} leído de columnas de límite
-    """
+    """Lee la tabla de defectos de Camerican de forma robusta, ignorando SOLO por el título."""
     for table in doc.tables:
-        all_text = " ".join(c.text.strip().lower()
-                            for row in table.rows for c in row.cells)
-        if "defect" not in all_text:
-            continue
         if len(table.rows) < 2:
             continue
+            
+        first_row_text = " ".join(c.text.strip().lower() for c in table.rows[0].cells)
+        all_text = " ".join(c.text.strip().lower() for row in table.rows for c in row.cells)
+        
+        # FILTRO INTELIGENTE: Ignorar solo si el encabezado de la tabla es el organoléptico
+        if "organoleptic" in first_row_text or "physical &" in first_row_text:
+            continue
+            
+        # Buscar palabras clave de que es una tabla de evaluación
+        if not any(kw in all_text for kw in ["defect", "limit", "tolerance", "parameter", "quality"]):
+            continue
+
         header_row = table.rows[0]
         ncols = len(header_row.cells)
 
-        # Detectar columnas de frutas izq (límites) y der (resultados)
         seen = {}
-        fruit_cols_left  = []   # [(col_idx, fruta)]
-        fruit_cols_right = []   # [(col_idx, fruta)]
+        fruit_cols_left = []
+        fruit_cols_right = []
         for ci, cell in enumerate(header_row.cells):
             txt = cell.text.strip()
-            if not txt or txt.lower() in ("defects limit", "defect limit", ""):
+            # Ignorar palabras genéricas de los encabezados
+            if not txt or txt.lower() in ("defects limit", "defect limit", "parameters", "results", "limit", "result", "tolerance"):
                 continue
             if txt in seen:
                 fruit_cols_right.append((ci, txt))
@@ -648,41 +656,42 @@ def read_camerican_defect_structure(doc):
                 seen[txt] = ci
                 fruit_cols_left.append((ci, txt))
 
-        frutas = [t for _, t in fruit_cols_left]
-        result_col_map = {t: ci for ci, t in fruit_cols_right}  # fruta → col resultado
-        limit_col_map  = {t: ci for ci, t in fruit_cols_left}   # fruta → col límite
-        result_col_start = fruit_cols_right[0][0] if fruit_cols_right else (ncols // 2 + 1)
+        # Si no hay columnas duplicadas, asumimos que es tabla simple (Cereza, Piña, Mango)
+        frutas = [t for _, t in fruit_cols_left] if fruit_cols_left else ["Producto"]
+        result_col_map = {t: ci for ci, t in fruit_cols_right} if fruit_cols_right else {frutas[0]: ncols - 1}
+        limit_col_map = {t: ci for ci, t in fruit_cols_left} if fruit_cols_left else {frutas[0]: 1 if ncols > 2 else 0}
+        result_col_start = fruit_cols_right[0][0] if fruit_cols_right else (ncols - 1)
 
-        params   = []
-        defaults = {}  # {param: {fruta: default_val}}
-        limits   = {}  # {param: {fruta: (num, tipo)}}
-
+        params = []
+        defaults = {}
+        limits = {}
         for row in table.rows[1:]:
-            if not row.cells:
+            if len(row.cells) < 2:
                 continue
             p = row.cells[0].text.strip()
             if not p or p.lower() in ("parameters", "% parameters", ""):
                 continue
             params.append(p)
             defaults[p] = {}
-            limits[p]   = {}
+            limits[p] = {}
             for fruta in frutas:
-                # Default: valor en columna de resultado
-                rc = result_col_map.get(fruta)
-                if rc is not None and rc < len(row.cells):
+                rc = result_col_map.get(fruta, ncols - 1)
+                if rc < len(row.cells):
                     defaults[p][fruta] = row.cells[rc].text.strip()
                 else:
                     defaults[p][fruta] = ""
-                # Límite: valor en columna de límite
-                lc = limit_col_map.get(fruta)
-                if lc is not None and lc < len(row.cells):
+
+                lc = limit_col_map.get(fruta, 1)
+                if lc < len(row.cells) and lc != rc:
                     lim_txt = row.cells[lc].text.strip()
                     num, tipo = _parse_limit_value(lim_txt)
                     limits[p][fruta] = (num, tipo, lim_txt)
                 else:
                     limits[p][fruta] = (None, None, "")
 
-        return frutas, params, result_col_start, defaults, limits
+        if params:
+            return frutas, params, result_col_start, defaults, limits
+            
     return [], [], 1, {}, {}
 
 def fill_camerican_brix_ph(doc, brix_ph_vals):
@@ -915,8 +924,14 @@ def fill_lot_table(doc, lot_data):
 
 def estilizar_nombre_archivo(embarque, po, producto):
     producto_fmt = re.sub(r"[^a-zA-Z0-9]+", "_", producto.strip())[:40]
-    po_clean     = re.sub(r'[^0-9]', '', str(po))
-    return f"COA_{embarque}_PO{po_clean}_{producto_fmt}.docx"
+    po_clean     = re.sub(r'[^0-9A-Za-z]', '', str(po))
+    
+    # PARCHE 5: Solo agregar el tag PO si realmente existe un número válido
+    if po_clean and po_clean.lower() not in ("spo", "sinpo", "na", "none", ""):
+        return f"COA_{embarque}_PO{po_clean}_{producto_fmt}.docx"
+        
+    # Si no hay PO, el nombre queda más limpio sin el "PO" fantasma
+    return f"COA_{embarque}_{producto_fmt}.docx"
 
 def format_shipment_number(raw):
     if not raw: return "SIN_EMBARQUE"
@@ -931,6 +946,7 @@ def extract_data_from_pdf(pdf_path):
             full_text += page.extract_text(x_tolerance=2, y_tolerance=3) + "\n"
         patterns = {
             "raw_embarque": r"(?:Boarding|Shipment|Embarque)\s*Nº?\s*([A-ZΕΝ\s-]*\d+)",
+            "fecha_embarque": r"(?:Ex-Factory|Date|Fecha|Shipment Date)[:\s]+([0-9]{1,2}[-/][0-9]{1,2}[-/][0-9]{2,4})",
             "cliente":      r"Customer:\s*(.*?)(?:\n|Container)",
             "po":           r"PO\s*Number:\s*(\S+)",
             "contenedor":   r"Container\s*Number:\s*([^\n]+)",
@@ -942,6 +958,9 @@ def extract_data_from_pdf(pdf_path):
             match = re.search(pattern, full_text, re.IGNORECASE)
             if match:
                 data["general_info"][key] = match.group(1).strip()
+        match_ex = re.search(r"Ex-Factory[:\s]+([0-9]{1,2}[-/][0-9]{1,2}[-/][0-9]{2,4})", full_text, re.IGNORECASE)
+        if match_ex:
+            data["general_info"]["fecha_embarque"] = match_ex.group(1).strip()        
         data["general_info"]["embarque"] = format_shipment_number(
             data["general_info"].get("raw_embarque", ""))
 
@@ -971,210 +990,29 @@ def extract_data_from_pdf(pdf_path):
                 data["products"].extend(lots)
     return data
 
-
-def _normalize_text_token(text):
-    text = unicodedata.normalize("NFKD", text or "")
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
-
-
-def _canonical_product_name(name):
-    aliases = config.get("product_alias_map", {}) or {}
-    norm = _normalize_text_token(name)
-    for canonical, alias_list in aliases.items():
-        if _normalize_text_token(canonical) == norm:
-            return canonical
-        for alias in alias_list or []:
-            if _normalize_text_token(alias) == norm:
-                return canonical
-    return name
-
-
-def _normalize_micro_value(raw_value):
-    """Normaliza valores microbiológicos. Convierte 10^n y notación científica a entero string."""
-    if raw_value is None:
-        return ""
-    value = str(raw_value).strip()
-    if not value:
-        return ""
-
-    v = value.replace("×", "x").replace("X", "x")
-    if re.fullmatch(r"\d+\^\d+", v):
-        b, e = v.split("^")
-        try:
-            return str(int(float(b) ** int(e)))
-        except Exception:
-            return value
-
-    sci = re.match(r"^\s*([0-9]+(?:[.,][0-9]+)?)\s*(?:x\s*10\^?|e)\s*([+-]?\d+)\s*$", v, re.IGNORECASE)
-    if sci:
-        base = sci.group(1).replace(",", ".")
-        exp = sci.group(2)
-        try:
-            return str(int(round(float(base) * (10 ** int(exp)))))
-        except Exception:
-            return value
-    return value
-
-
-def _extract_micro_from_text(raw_text, source_pdf=""):
-    """
-    Extrae resultados microbiológicos desde texto plano de PDF.
-    Devuelve lista de bloques: [{producto, lote, resultados, source_pdf}].
-    """
-    if not raw_text:
-        return []
-
-    text = raw_text.replace("\r", "\n")
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-
-    lot_re = re.compile(r"\b(\d{5}(?:-\d+)?)\b")
-    product_re = re.compile(r"(?:product|producto)\s*[:\-]\s*(.+)$", re.IGNORECASE)
-    sample_re = re.compile(r"(?:sample|muestra)\s*[:\-]\s*(.+)$", re.IGNORECASE)
-
-    metric_patterns = {
-        "TPC": re.compile(r"(total\s*plate|t\.?p\.?c|ram|recuento\s*aerobios?)", re.IGNORECASE),
-        "Coliforms": re.compile(r"(total\s*coliform|coliformes?)", re.IGNORECASE),
-        "Enterobacteria": re.compile(r"(enterobacter)", re.IGNORECASE),
-        "Ecoli": re.compile(r"(e\.?\s*coli)", re.IGNORECASE),
-        "Yeast": re.compile(r"(yeast|levadur)", re.IGNORECASE),
-        "Mold": re.compile(r"(mold|mould|hong)", re.IGNORECASE),
-        "Staph": re.compile(r"(staph|staphylococcus|coagulase)", re.IGNORECASE),
-        "Salmonella": re.compile(r"(salmonella)", re.IGNORECASE),
-        "Listeria": re.compile(r"(listeria)", re.IGNORECASE),
-    }
-    value_re = re.compile(
-        r"(?:(?:<|>)\s*\d+(?:[.,]\d+)?)|(?:\d+(?:[.,]\d+)?(?:\s*(?:x|×)\s*10\^?\s*\d+)?)|(?:\d+\^\d+)|(?:negative|negativo|absence|absent|not\s*detected)",
-        re.IGNORECASE,
-    )
-
-    blocks = []
-    current = {"producto": "", "lote": "", "resultados": {}, "source_pdf": os.path.basename(source_pdf or "")}
-
-    def flush():
-        if current.get("lote") and current.get("resultados"):
-            blocks.append({
-                "producto": _canonical_product_name(current.get("producto", "") or "Producto sin nombre"),
-                "producto_original": current.get("producto", "") or "",
-                "lote": current.get("lote"),
-                "resultados": dict(current.get("resultados", {})),
-                "source_pdf": current.get("source_pdf", ""),
-            })
-
-    for ln in lines:
-        p_match = product_re.search(ln) or sample_re.search(ln)
-        if p_match:
-            current["producto"] = p_match.group(1).strip()
-
-        lots = lot_re.findall(ln)
-        if lots:
-            if current.get("lote") and current.get("resultados") and lots[0] != current["lote"]:
-                flush()
-                current["resultados"] = {}
-            current["lote"] = lots[0].split("-")[0]
-
-        for key, patt in metric_patterns.items():
-            if not patt.search(ln):
-                continue
-            vmatch = value_re.search(ln)
-            if vmatch:
-                current["resultados"][key] = _normalize_micro_value(vmatch.group(0))
-
-            # n-series: parametro (1)...(5)
-            n_match = re.search(r"\((\d)\)\s*[:\-]?\s*([^\s]+)", ln)
-            if n_match and key in {"TPC", "Coliforms", "Ecoli", "Yeast", "Mold"}:
-                idx = int(n_match.group(1))
-                if 1 <= idx <= 5:
-                    current["resultados"][f"{key}_n{idx}"] = _normalize_micro_value(n_match.group(2))
-
-    flush()
-    return blocks
-
-
-def _extract_micro_from_pdf(pdf_path):
-    text = ""
-    try:
-        with pdfplumber.open(pdf_path) as pdf:
-            text = "\n".join((p.extract_text() or "") for p in pdf.pages)
-    except Exception:
-        text = ""
-    if not text.strip():
-        text = _extract_text_from_pdf_with_ocr(pdf_path)
-    if not text.strip():
-        return []
-    return _extract_micro_from_text(text, source_pdf=pdf_path)
-
-
-def _extract_text_from_pdf_with_ocr(pdf_path):
-    """Fallback OCR para PDFs escaneados (si librerías OCR están disponibles)."""
-    try:
-        from pdf2image import convert_from_path
-        import pytesseract
-    except Exception:
-        return ""
-
-    texts = []
-    try:
-        images = convert_from_path(pdf_path, dpi=300)
-        for img in images:
-            texts.append(pytesseract.image_to_string(img, lang="eng+spa"))
-    except Exception:
-        return ""
-    return "\n".join(texts)
-
-
-def _merge_detected_micro_blocks(blocks):
-    """
-    Agrupa bloques por producto/lote y fusiona resultados detectados.
-    Retorna productos_lotes, formatos, prefill_results, metadata.
-    """
-    grouped = {}
-    sources = {}
-    for b in blocks:
-        producto = _canonical_product_name(b.get("producto", "") or "Producto sin nombre")
-        lote = (b.get("lote", "") or "").split("-")[0]
-        if not lote:
-            continue
-        key = (producto, lote)
-        if key not in grouped:
-            grouped[key] = {}
-            sources[key] = set()
-        grouped[key].update(b.get("resultados", {}))
-        if b.get("source_pdf"):
-            sources[key].add(b["source_pdf"])
-
-    productos_lotes = {}
-    productos_formatos = {}
-    prefill_results = {}
-    metadata = {}
-
-    for (producto, lote), resultados in grouped.items():
-        productos_lotes.setdefault(producto, []).append(lote)
-        prefill_results.setdefault(producto, {})[lote] = resultados
-        productos_formatos.setdefault(producto, _detect_micro_format("", producto))
-        metadata[(producto, lote)] = {"sources": sorted(list(sources.get((producto, lote), set())))}
-
-    for prod in productos_lotes:
-        productos_lotes[prod] = sorted(list(dict.fromkeys(productos_lotes[prod])))
-    return productos_lotes, productos_formatos, prefill_results, metadata
-
 # ============================================================
 # VENTANA DE MICROBIOLOGÍA
 # ============================================================
 
 class MicrobiologyInputDialog(tk.Toplevel):
-    def __init__(self, parent, productos_lotes, productos_formatos, cliente, micro_history, prefill_results=None):
+    def __init__(self, parent, productos_lotes, productos_formatos, cliente, micro_history):
         super().__init__(parent)
         self.title("Resultados Microbiológicos")
-        self.geometry("820x660")
+        self.geometry("980x680")  # Cambiado a 980px para dar margen a n1...n5
         self.resizable(True, True)
+        self.transient(parent)
         self.grab_set()
+        
+        # Centra la ventana flotante en la pantalla respecto al programa principal
+        self.update_idletasks()
+        x = parent.winfo_x() + (parent.winfo_width() - 980) // 2
+        y = parent.winfo_y() + (parent.winfo_height() - 680) // 2
+        self.geometry(f"980x680+{max(0, x)}+{max(0, y)}")
 
         self.cliente            = cliente
         self.productos_lotes    = productos_lotes
         self.productos_formatos = productos_formatos
         self.micro_history      = micro_history
-        self.prefill_results    = prefill_results or {}
         self.confirmed          = False
         self.vars               = {}
         self.formato_vars       = {}
@@ -1274,11 +1112,125 @@ class MicrobiologyInputDialog(tk.Toplevel):
         for k, v in self._clipboard.items():
             if k in lote_vars:
                 lote_vars[k].set(v)
+# -------------------------------------------------------------
+    def _buscar_en_historial(self, producto, lote):
+        """Abre un explorador de la base de datos con buscador inteligente y columnas ordenables."""
+        self.micro_history = load_micro_history()
+
+        top = tk.Toplevel(self)
+        top.title(f"Base de Datos - Asignar a Lote {lote}")
+        top.geometry("850x420") 
+        top.transient(self)
+        top.grab_set()
+
+        ttk.Label(top, text=f"Selecciona un resultado para cargar en el Lote {lote}:", font=("Segoe UI", 9, "bold")).pack(pady=10, padx=10, anchor="w")
+
+        search_frame = ttk.Frame(top)
+        search_frame.pack(fill=tk.X, padx=10, pady=(0, 10))
+        ttk.Label(search_frame, text="🔍 Buscar:", foreground="#154360", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 5))
+        
+        search_var = tk.StringVar()
+        search_entry = ttk.Entry(search_frame, textvariable=search_var, width=40)
+        search_entry.pack(side=tk.LEFT)
+        
+        ttk.Button(search_frame, text="✖ Limpiar todo", command=lambda: search_var.set(""), style="Small.TButton").pack(side=tk.LEFT, padx=5)
+        ttk.Label(search_frame, text="(Usa múltiples palabras, ej: 'strawberries 53221')", font=("Segoe UI", 8, "italic"), foreground="#85C1E9").pack(side=tk.LEFT, padx=5)
+
+        tree_frame = ttk.Frame(top)
+        tree_frame.pack(fill=tk.BOTH, expand=True, padx=10)
+
+        cols = ("Lote", "Producto", "Cliente", "Fecha")
+        tree = ttk.Treeview(tree_frame, columns=cols, show="headings", height=10)
+
+        # --- NUEVO: FUNCIÓN PARA ORDENAR AL HACER CLIC ---
+        def _sort_treeview(col, descending):
+            data = [(tree.set(child, col), child) for child in tree.get_children('')]
+            # Intenta ordenar como número (útil para Lotes), si falla usa orden alfabético
+            try:
+                data.sort(key=lambda t: float(t[0].replace(',', '.')), reverse=descending)
+            except ValueError:
+                data.sort(key=lambda t: t[0].lower(), reverse=descending)
+            for index, (val, child) in enumerate(data):
+                tree.move(child, '', index)
+            # Cambia la dirección para el próximo clic
+            tree.heading(col, command=lambda: _sort_treeview(col, not descending))
+
+        tree.heading("Lote", text="Nro. Lote ↕", command=lambda: _sort_treeview("Lote", False))
+        tree.heading("Producto", text="Producto ↕", command=lambda: _sort_treeview("Producto", False))
+        tree.heading("Cliente", text="Cliente ↕", command=lambda: _sort_treeview("Cliente", False))
+        tree.heading("Fecha", text="Fecha de Ingreso ↕", command=lambda: _sort_treeview("Fecha", False))
+        
+        tree.column("Lote", width=120, anchor="center")
+        tree.column("Producto", width=250, anchor="w")
+        tree.column("Cliente", width=200, anchor="w")
+        tree.column("Fecha", width=120, anchor="center")
+        
+        scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        registros_lista = []
+        for key, record in self.micro_history.items():
+            if isinstance(key, tuple) and len(key) == 3:
+                rec_cli, rec_prod, rec_lote = key
+                fecha = record.get("Fecha", "Sin fecha")
+                nombre_prod_bd = record.get("Producto", rec_prod)
+                registros_lista.append((rec_lote, nombre_prod_bd, rec_cli, fecha, record))
+                
+        registros_lista.reverse()
+
+        # --- NUEVO: BÚSQUEDA INTELIGENTE ---
+        def _actualizar_lista(*args):
+            tree.delete(*tree.get_children())
+            query_terms = search_var.get().lower().strip().split() # Divide las palabras
+            
+            for i, (r_lote, r_prod, r_cli, r_fecha, r_data) in enumerate(registros_lista):
+                # Combina toda la información en un solo bloque de texto
+                texto_combinado = f"{r_lote} {r_prod} {r_cli}".lower()
+                
+                # Verifica que TODAS las palabras escritas coincidan (sin importar el orden)
+                if all(term in texto_combinado for term in query_terms):
+                    tree.insert("", tk.END, iid=str(i), values=(r_lote, r_prod, r_cli, r_fecha))
+            
+            children = tree.get_children()
+            if children:
+                tree.selection_set(children[0])
+
+        search_var.trace_add("write", _actualizar_lista)
+
+        def _cargar():
+            sel = tree.selection()
+            if not sel: return
+            idx = int(sel[0]) 
+            encontrado = registros_lista[idx][4] 
+            
+            lote_vars = self.vars.get(producto, {}).get(lote, {})
+            campos_llenados = 0
+            for param, var in lote_vars.items():
+                if param in encontrado and encontrado[param]:
+                    var.set(encontrado[param])
+                    campos_llenados += 1
+                    
+            from tkinter import messagebox
+            messagebox.showinfo("Éxito", f"Se cargaron {campos_llenados} campos desde el registro seleccionado.", parent=top)
+            top.lift()
+            top.focus_force()
+            
+        tree.bind("<Double-1>", lambda e: _cargar())
+        btn_frame = ttk.Frame(top)
+        btn_frame.pack(fill=tk.X, pady=10, padx=10)
+        ttk.Button(btn_frame, text="✅ Cargar Seleccionado", command=_cargar, style="Accent.TButton").pack(side=tk.RIGHT)
+        ttk.Button(btn_frame, text="Cerrar", command=top.destroy).pack(side=tk.RIGHT, padx=5)
+        
+        search_var.set("")
+        _actualizar_lista()
+        search_entry.focus_set()     
 
     def _build_lot_tab(self, parent, producto, lote, params, tipo):
         hist_key = (self.cliente.lower().strip(), _normalizar_producto(producto), lote)
         hist     = self.micro_history.get(hist_key, {})
-        pref     = self.prefill_results.get(producto, {}).get(lote, {})
 
         # Barra superior con historial y botones copiar/pegar
         top_bar = ttk.Frame(parent)
@@ -1296,25 +1248,52 @@ class MicrobiologyInputDialog(tk.Toplevel):
         ttk.Button(top_bar, text="📌 Pegar resultados",
                    command=lambda p=producto, l=lote: self._paste_lote(p, l)
                    ).pack(side=tk.RIGHT, padx=(4,0))
-
+# NUEVO BOTÓN: Auto-Rellenar desde el historial
+        ttk.Button(top_bar, text="🔍 Buscar en BD",
+                   command=lambda p=producto, l=lote: self._buscar_en_historial(p, l)
+                   ).pack(side=tk.RIGHT, padx=(4,0))
+        
         container = ttk.Frame(parent)
         container.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
 
-        sb     = ttk.Scrollbar(container, orient="vertical")
-        canvas = tk.Canvas(container, highlightthickness=0, yscrollcommand=sb.set)
+        sb = ttk.Scrollbar(container, orient="vertical")
+        canvas = tk.Canvas(container, highlightthickness=0, bd=0, yscrollcommand=sb.set)
         sb.config(command=canvas.yview)
-        sb.pack(side=tk.RIGHT, fill=tk.Y)
-        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
+        
         sf = ttk.Frame(canvas)
         win = canvas.create_window((0, 0), window=sf, anchor="nw")
 
-        def _on_sf_cfg(e, c=canvas):
-            c.configure(scrollregion=c.bbox("all"))
-        def _on_canvas_cfg(e, c=canvas, w=win):
-            c.itemconfig(w, width=e.width)
-        sf.bind("<Configure>", _on_sf_cfg)
-        canvas.bind("<Configure>", _on_canvas_cfg)
+        def _ajustar_scroll(e=None):
+            sf.update_idletasks()
+            # Toma solo el bbox de los widgets reales dentro de sf
+            bbox = canvas.bbox("all")
+            if bbox:
+                # Limita el desplazamiento estricto desde y=0 hasta el alto real de las filas
+                canvas.configure(scrollregion=(0, 0, bbox[2], bbox[3]))
+            canvas.itemconfig(win, width=canvas.winfo_width())
+
+        sf.bind("<Configure>", _ajustar_scroll)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(win, width=e.width))
+
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        # Forzar inicio pegado arriba sin desplazamiento externo
+        canvas.yview_moveto(0)
+
+        sf.bind("<Configure>", _ajustar_scroll)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(win, width=e.width))
+
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        # Obligar al canvas a iniciar en la posición (0,0) sin espacios fantasma
+        canvas.yview_moveto(0)
+        self.after(20, lambda: (canvas.yview_moveto(0), _ajustar_scroll()))
+
+        # Forzar que el canvas arranque pegado arriba (y=0)
+        canvas.yview_moveto(0)
+        self.after(50, lambda: canvas.yview_moveto(0))
 
         self.vars[producto][lote] = {}
         row_idx = 0
@@ -1333,7 +1312,7 @@ class MicrobiologyInputDialog(tk.Toplevel):
                 row_idx += 1
                 for n in range(1, 6):
                     val_key  = f"{clave}_n{n}"
-                    hist_val = pref.get(val_key, hist.get(val_key, defecto))
+                    hist_val = hist.get(val_key, defecto)
                     ttk.Label(sf, text=f"n{n}:", width=4, anchor=tk.E).grid(
                         row=row_idx, column=(n-1)*2, padx=(4,1), pady=1, sticky=tk.E)
                     var = tk.StringVar(value=str(hist_val) if hist_val else "")
@@ -1342,7 +1321,7 @@ class MicrobiologyInputDialog(tk.Toplevel):
                     self.vars[producto][lote][val_key] = var
                 row_idx += 1
             else:
-                hist_val = pref.get(clave, hist.get(clave, defecto))
+                hist_val = hist.get(clave, defecto)
                 ttk.Label(sf, text=nombre, width=26, anchor=tk.W).grid(
                     row=row_idx, column=0, padx=5, pady=3, sticky=tk.W)
                 var = tk.StringVar(value=str(hist_val) if hist_val else "")
@@ -1361,15 +1340,20 @@ class MicrobiologyInputDialog(tk.Toplevel):
             f"Formato '{formato}' aplicado a todos los productos.")
 
     def _apply_arrow_nav(self):
-        """Recolecta todos los Entry de la ventana y registra navegación."""
+        """Recolecta únicamente los campos Entry visibles para una navegación sin interrupciones."""
         entries = []
         def _collect(w):
             if isinstance(w, (ttk.Entry, tk.Entry)):
-                entries.append(w)
+                try:
+                    if w.winfo_viewable():
+                        entries.append(w)
+                except Exception:
+                    pass
             for child in w.winfo_children():
                 _collect(child)
         _collect(self)
-        register_arrow_nav(entries)
+        if entries:
+            register_arrow_nav(entries)
 
     def _on_confirm(self):
         self.confirmed = True
@@ -1400,6 +1384,7 @@ class MicroFormatEditor(tk.Toplevel):
         self.title("Editor de Formatos Microbiológicos")
         self.geometry("960x600")
         self.resizable(True, True)
+        self.transient(parent)
         self.grab_set()
         self._build_ui()
 
@@ -1424,6 +1409,7 @@ class MicroFormatEditor(tk.Toplevel):
         ttk.Button(bf, text="Borrar",   command=self._delete,width=7).pack(side=tk.LEFT, padx=1)
         ttk.Button(bf, text="Subir",    command=self._move_up,  width=6).pack(side=tk.LEFT, padx=1)
         ttk.Button(bf, text="Bajar",    command=self._move_down,width=6).pack(side=tk.LEFT, padx=1)
+        ttk.Button(bf, text="A-Z", command=self._sort_az, width=5).pack(side=tk.LEFT, padx=1)
 
         right = ttk.Frame(main)
         main.add(right, weight=4)
@@ -1569,6 +1555,12 @@ class MicroFormatEditor(tk.Toplevel):
         self.listbox.selection_set(idx + 1)
         self.listbox.see(idx + 1)
 
+    def _sort_az(self):
+        keys = sorted(config["micro_formats"].keys(), key=lambda x: x.lower())
+        config["micro_formats"] = {k: config["micro_formats"][k] for k in keys}
+        save_config(config)
+        self._refresh_list()    
+
     def _delete(self):
         sel = self.listbox.curselection()
         if not sel: return
@@ -1588,6 +1580,7 @@ class QualityFormatEditor(tk.Toplevel):
         self.title("Editor de Formatos de Calidad (Defectos)")
         self.geometry("860x580")
         self.resizable(True, True)
+        self.transient(parent)
         self.grab_set()
         self._build_ui()
 
@@ -1612,6 +1605,7 @@ class QualityFormatEditor(tk.Toplevel):
         ttk.Button(bf, text="Borrar",   command=self._delete,width=7).pack(side=tk.LEFT, padx=1)
         ttk.Button(bf, text="Subir",    command=self._move_up,  width=6).pack(side=tk.LEFT, padx=1)
         ttk.Button(bf, text="Bajar",    command=self._move_down,width=6).pack(side=tk.LEFT, padx=1)
+        ttk.Button(bf, text="A-Z", command=self._sort_az, width=5).pack(side=tk.LEFT, padx=1)
 
         right = ttk.Frame(main)
         main.add(right, weight=4)
@@ -1734,6 +1728,12 @@ class QualityFormatEditor(tk.Toplevel):
         self.listbox.selection_set(idx + 1)
         self.listbox.see(idx + 1)
 
+    def _sort_az(self):
+        keys = sorted(config["quality_formats"].keys(), key=lambda x: x.lower())
+        config["quality_formats"] = {k: config["quality_formats"][k] for k in keys}
+        save_config(config)
+        self._refresh_list()    
+
     def _delete(self):
         sel = self.listbox.curselection()
         if not sel: return
@@ -1769,10 +1769,19 @@ class QualityFormatEditor(tk.Toplevel):
 # Mapa cliente → formato microbiologico
 # Cada entrada: (keyword_en_cliente_o_producto, formato)
 def _detect_micro_format(cliente, producto=""):
-    """Detecta formato micro por nombre de cliente y/o marca en el producto.
-    Lee los mapas desde config para que sean editables sin tocar el codigo."""
+    """Detecta formato micro priorizando marcas/productos específicos antes que clientes generales."""
     cliente_low  = (cliente  or '').lower()
     producto_low = (producto or '').lower()
+
+    # 1. Filtros ultra específicos (¡Tienen prioridad máxima!)
+    if "great value" in producto_low or "great value" in cliente_low:
+        return "VLM Great Value"
+    if "trader joe" in cliente_low or "trader joe" in producto_low:
+        return "Trader Joe's"
+    if "livemore" in cliente_low or "livemore" in producto_low:
+        return "Livemore"
+    if "camerican" in cliente_low or "camerican" in producto_low:
+        return "Camerican"
 
     def _resolve(fmt_name):
         for cfg_name in config.get('micro_formats', {}):
@@ -1781,14 +1790,17 @@ def _detect_micro_format(cliente, producto=""):
                 return cfg_name
         return fmt_name
 
-    for entry in config.get('client_map', DEFAULT_CLIENT_MAP):
-        if entry['keyword'].lower() in cliente_low:
-            return _resolve(entry['formato'])
-
+    # 2. Buscar por MARCA en el producto primero (es más específico que el cliente)
     for entry in config.get('brand_map', DEFAULT_BRAND_MAP):
         if entry['keyword'].lower() in producto_low:
             return _resolve(entry['formato'])
 
+    # 3. Buscar por CLIENTE general solo si no encontró marcas
+    for entry in config.get('client_map', DEFAULT_CLIENT_MAP):
+        if entry['keyword'].lower() in cliente_low:
+            return _resolve(entry['formato'])
+
+    # 4. Fallback por defecto
     micro_keys = list(config.get('micro_formats', {}).keys())
     return micro_keys[0] if micro_keys else ''
 
@@ -1810,19 +1822,152 @@ QUALITY_KEYWORDS = {
     "Arilos":             ["aril", "pomegranate", "granada"],
 }
 
-def _detect_quality_format(producto):
-    prod_low = producto.lower()
-    for fmt_name, kws in sorted(QUALITY_KEYWORDS.items(),
-                                 key=lambda x: -max(len(k) for k in x[1])):
+def _detect_quality_format(producto, cliente=""):
+    """Detecta el formato de calidad relacionando el cliente/marca con el producto."""
+    prod_low = (producto or "").lower()
+    cli_low  = (cliente or "").lower()
+    full_text = f"{cli_low} {prod_low}"
+
+    # 1. Clientes / Marcas VLM (Great Value)
+    if "vlm" in full_text or "great value" in full_text:
+        if any(k in prod_low for k in ["mix", "blend", "berry", "triple", "medley"]):
+            return "VLM Mix"
+        elif any(k in prod_low for k in ["strawberr", "frutilla"]):
+            return "VLM Frutilla"
+        elif any(k in prod_low for k in ["blueberr", "arandano"]):
+            return "VLM Arándano"
+        elif any(k in prod_low for k in ["cherr", "cereza"]):
+            return "VLM Cereza"
+        elif any(k in prod_low for k in ["blackberr", "mora"]):
+            return "VLM Mora"
+        elif any(k in prod_low for k in ["raspberr", "frambuesa"]):
+            return "VLM Frambuesa"
+
+    # 2. Woodland Partners (WP) y Marcas asociadas
+    wp_brands = ["woodland", "food lion", "bowl & basket", "shoprite", "hannaford", "nature's promise"]
+    if any(b in full_text for b in wp_brands):
+        if any(k in prod_low for k in ["mix", "blend", "berry", "triple"]): return "WP Mix"
+        elif any(k in prod_low for k in ["strawberr", "frutilla"]):       return "WP Frutilla"
+        elif any(k in prod_low for k in ["blueberr", "arandano"]):        return "WP Arándano"
+        elif any(k in prod_low for k in ["cherr", "cereza"]):             return "WP Cereza"
+        elif any(k in prod_low for k in ["blackberr", "mora"]):           return "WP Mora"
+        elif any(k in prod_low for k in ["raspberr", "frambuesa"]):       return "WP Frambuesa"
+
+    # 3. Woolworths / Macro (WW)
+    if any(b in full_text for b in ["woolworths", "macro"]):
+        if any(k in prod_low for k in ["mix", "blend", "berry"]):         return "WW Mix"
+        elif any(k in prod_low for k in ["strawberr", "frutilla"]):       return "WW Frutilla"
+        elif any(k in prod_low for k in ["blueberr", "arandano"]):        return "WW Arándano"
+
+    # 4. Livemore Mix
+    if "livemore" in full_text and any(k in prod_low for k in ["mix", "blend", "berry"]):
+        return "Livemore Mix"
+
+    # 5. Detección genérica por tipo de fruta
+    for fmt_name, kws in sorted(QUALITY_KEYWORDS.items(), key=lambda x: -max(len(k) for k in x[1])):
         for kw in kws:
             if kw in prod_low:
-                # Map back to actual config key
                 for cfg_name in config.get('quality_formats', {}):
                     if cfg_name.lower().replace(' ','').startswith(fmt_name.lower().replace(' ','')[:6]):
                         return cfg_name
                 return fmt_name
-    return list(config.get('quality_formats', {}).keys())[0] if config.get('quality_formats') else ''
+
+    quality_keys = list(config.get('quality_formats', {}).keys())
+    return quality_keys[0] if quality_keys else ''
 class COAGeneratorApp:
+    def _crear_boton_icono(self, parent, text, icon_name, command, state=tk.NORMAL, style="TButton", size=(20, 20), emoji=""):
+        """Intenta cargar un PNG de la carpeta 'iconos', si no existe, usa el emoji de respaldo."""
+        btn = ttk.Button(parent, text=f"  {text}", command=command, state=state, style=style)
+        path = os.path.join(APP_DIR, "iconos", icon_name)
+        if os.path.exists(path):
+            try:
+                img = ImageTk.PhotoImage(Image.open(path).resize(size, Image.Resampling.LANCZOS))
+                if not hasattr(self, '_icon_cache'):
+                    self._icon_cache = []
+                self._icon_cache.append(img)  # Guardar en memoria para que no desaparezca
+                btn.config(image=img, compound=tk.LEFT)
+                return btn
+            except Exception as e:
+                logging.error(f"Error cargando icono {icon_name}: {e}")
+        # Respaldo si no encuentra la imagen
+        btn.config(text=f"{emoji}  {text}")
+        return btn
+    def _cargar_imagen(self, icon_name, size=(20, 20)):
+        """Carga una imagen PNG suelta para usar en pestañas o cualquier otro lugar."""
+        path = os.path.join(APP_DIR, "iconos", icon_name)
+        if os.path.exists(path):
+            try:
+                img = ImageTk.PhotoImage(Image.open(path).resize(size, Image.Resampling.LANCZOS))
+                if not hasattr(self, '_icon_cache'):
+                    self._icon_cache = []
+                self._icon_cache.append(img)
+                return img
+            except Exception as e:
+                logging.error(f"Error cargando imagen suelta {icon_name}: {e}")
+        return None
+    def _aplicar_tema(self, nombre_tema, guardar=False):
+        """Aplica la paleta de colores inmersiva a ABSOLUTAMENTE TODOS los widgets."""
+        TEMAS = {
+            "Frutiger Aero":     {"bg": "#D4E6F1", "bg2": "#EAF2F8", "accent": "#3498DB", "fg": "#154360", "entry_bg": "#FFFFFF", "entry_fg": "#154360", "success": "#1E7C42", "done_bg": "#C8DFF0", "btn_txt": "white", "status": "#255F96", "work": "#1A4F7A"},
+            "Naranja Atardecer": {"bg": "#FDF2E9", "bg2": "#FEF9E7", "accent": "#E67E22", "fg": "#6E2C00", "entry_bg": "#FFFFFF", "entry_fg": "#6E2C00", "success": "#D35400", "done_bg": "#FDEBD0", "btn_txt": "white", "status": "#BA4A00", "work": "#873600"},
+            "Modo Oscuro Pro":   {"bg": "#121212", "bg2": "#1E1E1E", "accent": "#BB86FC", "fg": "#E0E0E0", "entry_bg": "#2C2C2C", "entry_fg": "#FFFFFF", "success": "#03DAC6", "done_bg": "#272727", "btn_txt": "black", "status": "#000000", "work": "#121212"},
+            "Cyberpunk":         {"bg": "#0B0C10", "bg2": "#1F2833", "accent": "#66FCF1", "fg": "#C5C6C7", "entry_bg": "#121212", "entry_fg": "#66FCF1", "success": "#45A29E", "done_bg": "#1A1A1D", "btn_txt": "black", "status": "#0B0C10", "work": "#000000"},
+            "Rojo Carmesí":      {"bg": "#FDEDEC", "bg2": "#FADBD8", "accent": "#E74C3C", "fg": "#78281F", "entry_bg": "#FFFFFF", "entry_fg": "#78281F", "success": "#B03A2E", "done_bg": "#F5B7B1", "btn_txt": "white", "status": "#943126", "work": "#641E16"},
+            "Celeste Menta":     {"bg": "#E0F7FA", "bg2": "#E0F2F1", "accent": "#00ACC1", "fg": "#004D40", "entry_bg": "#FFFFFF", "entry_fg": "#004D40", "success": "#00796B", "done_bg": "#B2DFDB", "btn_txt": "white", "status": "#006064", "work": "#004D40"},
+            "Azul GitHub":       {"bg": "#F6F8FA", "bg2": "#FFFFFF", "accent": "#0969DA", "fg": "#24292F", "entry_bg": "#F6F8FA", "entry_fg": "#24292F", "success": "#2DA44E", "done_bg": "#EAF0F6", "btn_txt": "white", "status": "#24292F", "work": "#1F2328"},
+            "Nordic Slate":      {"bg": "#2E3440", "bg2": "#3B4252", "accent": "#88C0D0", "fg": "#ECEFF4", "entry_bg": "#434C5E", "entry_fg": "#ECEFF4", "success": "#A3BE8C", "done_bg": "#434C5E", "btn_txt": "black", "status": "#2E3440", "work": "#2E3440"}
+        }
+
+        t = TEMAS.get(nombre_tema, TEMAS["Frutiger Aero"])
+        self.current_theme_colors = t  # Guardamos el tema actual en memoria
+
+        style = ttk.Style()
+        style.theme_use("clam")
+
+        self.root.configure(bg=t["bg"])
+        style.configure(".", background=t["bg"], foreground=t["fg"], font=("Segoe UI", 9))
+        style.configure("TFrame", background=t["bg"])
+        style.configure("TLabel", background=t["bg"], foreground=t["fg"])
+        
+        style.configure("TNotebook", background=t["bg"])
+        style.configure("TNotebook.Tab", background=t["bg2"], foreground=t["fg"], padding=(12, 4))
+        style.map("TNotebook.Tab", background=[("selected", t["bg"])], foreground=[("selected", t["accent"])])
+        
+        style.configure("TLabelframe", background=t["bg2"], bordercolor=t["accent"], borderwidth=1)
+        style.configure("TLabelframe.Label", background=t["bg2"], foreground=t["fg"], font=("Segoe UI", 9, "bold"))
+        
+        style.configure("TButton", background=t["bg2"], foreground=t["fg"], font=("Segoe UI", 9, "bold"))
+        style.map("TButton", background=[("active", t["accent"])], foreground=[("active", t["btn_txt"])])
+        style.configure("Accent.TButton", background=t["accent"], foreground=t["btn_txt"], font=("Segoe UI", 10, "bold"))
+
+        # Arreglo de contraste para cajas de texto y comboboxes
+        style.configure("TEntry", fieldbackground=t["entry_bg"], foreground=t["entry_fg"])
+        style.configure("TCombobox", fieldbackground=t["entry_bg"], foreground=t["entry_fg"])
+        style.map("TCombobox", fieldbackground=[("readonly", t["entry_bg"])])
+
+        # Actualización forzada de elementos específicos
+        if hasattr(self, "_gen_canvas"):
+            self._gen_canvas.configure(bg=t["bg"])
+            
+        if hasattr(self, "summary_text"):
+            self.summary_text.configure(bg=t["entry_bg"], fg=t["entry_fg"], selectbackground=t["accent"])
+
+        if hasattr(self, "status_label") and hasattr(self, "work_label"):
+            self.status_label.master.configure(bg=t["status"])
+            self.status_label.configure(bg=t["status"], fg="white")
+            self.work_label.configure(bg=t["work"], fg="white")
+
+        # Re-aplicar estilos a los pasos que ya estén completados
+        if hasattr(self, "_step_status"):
+            for step, is_done in self._step_status.items():
+                self._set_step_done(step, is_done)
+
+        if guardar:
+            config["tema_visual"] = nombre_tema
+            from coa_storage import save_config
+            save_config(config)
+            from tkinter import messagebox
+            messagebox.showinfo("Tema Guardado", f"El tema '{nombre_tema}' se ha guardado como predeterminado.")
     def __init__(self, root):
         self.root = root
         self.root.title("Generador de Certificados de Análisis (COA)")
@@ -1847,19 +1992,18 @@ class COAGeneratorApp:
         except Exception:
             pass
 
-        # ── Paleta Frutiger Aero ────────────────────────────────────────
-        # Fondos celeste suave, sin brillo excesivo
-        BG        = "#C8DFF0"   # celeste suave, fondo principal
-        BG2       = "#D8EAF5"   # celeste un poco más claro, frames interiores
-        PANEL     = "#E4F1FA"   # paneles / LabelFrames
-        ACCENT    = "#3A7FC1"   # azul Frutiger medio
-        ACCENT2   = "#255F96"   # azul más oscuro para hover
-        ACCENT_LT = "#B0D0EB"   # azul muy claro para tab inactiva
-        FG        = "#0D2137"   # texto principal — azul muy oscuro
-        FG_MID    = "#2A4A6B"   # texto secundario
-        FG_DIS    = "#3A5A7A"   # texto desactivado — oscuro y legible
-        BORDER    = "#8AB4D4"   # bordes
-        SUCCESS   = "#2E7D52"
+# ── Paleta Real Frutiger Aero (Burbujas, Cristal y Naturaleza) ─────
+        BG        = "#D4E6F1"   # Fondo principal: Celeste cielo/agua
+        BG2       = "#EAF2F8"   # Paneles internos: Celeste casi transparente
+        PANEL     = "#FFFFFF"   # Blanco puro para contrastar
+        ACCENT    = "#3498DB"   # Azul brillante (burbuja principal)
+        ACCENT2   = "#5DADE2"   # Celeste brillante (hover/brillo)
+        ACCENT_LT = "#AED6F6"   # Celeste suave
+        FG        = "#154360"   # Texto azul marino profundo
+        FG_MID    = "#21618C"   # Texto secundario
+        FG_DIS    = "#85C1E9"   # Texto desactivado
+        BORDER    = "#85C1E9"   # Bordes cristalinos
+        SUCCESS   = "#2ECC71"   # Verde vibrante (naturaleza)
 
         self.root.configure(bg=BG)
 
@@ -1867,98 +2011,102 @@ class COAGeneratorApp:
             background=BG, foreground=FG,
             font=("Segoe UI", 9), borderwidth=0)
 
-        style.configure("TFrame",   background=BG, padding=0)
-        style.configure("TLabel",   background=BG, foreground=FG,
-                        font=("Segoe UI", 9), padding=(2,2))
+        style.configure("TFrame", background=BG)
+        style.configure("TLabel", background=BG, foreground=FG, font=("Segoe UI", 9))
 
-        # Notebook — pestaña activa más grande/elevada que las inactivas
-        style.configure("TNotebook", background=BG, tabmargins=[2, 4, 0, 0])
+        # Pestañas (Efecto solapa con relieve)
+        style.configure("TNotebook", background=BG)
         style.configure("TNotebook.Tab",
             background=ACCENT_LT, foreground=FG_MID,
-            font=("Segoe UI", 9),
-            padding=(14, 5))
+            font=("Segoe UI", 9), padding=(14, 5), relief="raised", borderwidth=2)
         style.map("TNotebook.Tab",
             background=[("selected", PANEL)],
-            foreground=[("selected", ACCENT2)],
-            font=[("selected", ("Segoe UI", 10, "bold"))],
+            foreground=[("selected", ACCENT)],
+            font=[("selected", ("Segoe UI", 9, "bold"))],
             padding=[("selected", (16, 7))])
 
+        # Cajas (Efecto panel de cristal con borde doble/ridge)
         style.configure("TLabelframe",
-            background=PANEL, relief="groove",
-            bordercolor=BORDER, borderwidth=1)
+            background=BG2, relief="ridge", borderwidth=3, bordercolor=ACCENT_LT)
         style.configure("TLabelframe.Label",
-            background=PANEL, foreground=ACCENT2,
-            font=("Segoe UI", 9, "bold"), padding=(4,2))
+            background=BG2, foreground=FG, font=("Segoe UI", 9, "bold"))
 
-        # Botones normales
+        # Botones (EFECTO BURBUJA / 3D)
         style.configure("TButton",
-            background=ACCENT, foreground="white",
-            font=("Segoe UI", 9, "bold"),
-            padding=(10, 5), relief="flat", borderwidth=0)
+            background=ACCENT_LT, foreground=FG, font=("Segoe UI", 9, "bold"),
+            padding=(10, 5), relief="raised", borderwidth=3)
         style.map("TButton",
-            background=[("active", ACCENT2), ("disabled", ACCENT_LT)],
-            foreground=[("active", "white"), ("disabled", FG_DIS)])
+            background=[("active", ACCENT2)],
+            relief=[("pressed", "sunken")])  # Se hunde al hacer clic
 
+        # Entradas de texto (Efecto hundido 3D)
         style.configure("TEntry",
             fieldbackground="white", foreground=FG,
-            bordercolor=BORDER, lightcolor=BORDER,
-            darkcolor=BORDER, insertcolor=FG,
-            padding=(6, 4), relief="flat")
-        style.map("TEntry",
-            fieldbackground=[("focus", "#EDF6FF")],
-            bordercolor=[("focus", ACCENT)])
+            padding=(6, 4), relief="sunken", borderwidth=2)
+        style.map("TEntry", fieldbackground=[("focus", "#E8F8F5")])
 
         style.configure("TCombobox",
             fieldbackground="white", foreground=FG,
-            padding=(6, 4), relief="flat")
-        style.map("TCombobox",
-            fieldbackground=[("readonly", "white")],
-            foreground=[("disabled", FG_DIS)])
+            padding=(6, 4), relief="sunken", borderwidth=2)
+        style.map("TCombobox", fieldbackground=[("readonly", "white")])
 
-        # Botón grande de generar
+        # Botón Grande (Burbuja Azul Vibrante)
         style.configure("Accent.TButton",
             background=ACCENT, foreground="white",
-            font=("Segoe UI", 10, "bold"), padding=(14, 7))
+            font=("Segoe UI", 10, "bold"), padding=(14, 7), relief="raised", borderwidth=4)
         style.map("Accent.TButton",
-            background=[("active", ACCENT2), ("disabled", ACCENT_LT)],
-            foreground=[("disabled", FG_DIS)])
+            background=[("active", "#2980B9"), ("disabled", ACCENT_LT)],
+            relief=[("pressed", "sunken")])
 
+        # Botón Éxito (Burbuja Verde Naturaleza)
         style.configure("Success.TButton",
             background=SUCCESS, foreground="white",
-            font=("Segoe UI", 9, "bold"), padding=(10, 5))
+            font=("Segoe UI", 9, "bold"), padding=(10, 5), relief="raised", borderwidth=3)
         style.map("Success.TButton",
-            background=[("active", "#1C5C3A")],
-            foreground=[("disabled", FG_DIS)])
+            background=[("active", "#27AE60")],
+            relief=[("pressed", "sunken")])
 
+        # Botones Pequeños
         style.configure("Small.TButton",
-            background="#4A8EC2", foreground="white",
-            font=("Segoe UI", 8), padding=(6, 3))
+            background=ACCENT_LT, foreground=FG,
+            font=("Segoe UI", 8), padding=(6, 3), relief="raised", borderwidth=2)
         style.map("Small.TButton",
-            background=[("active", "#C0392B"), ("disabled", ACCENT_LT)],
-            foreground=[("active", "white"), ("disabled", FG_DIS)])
+            background=[("active", ACCENT2)],
+            relief=[("pressed", "sunken")])
 
         style.configure("TSeparator", background=BORDER)
-        style.configure("TScrollbar",
-            background=ACCENT_LT, troughcolor=BG2,
-            arrowcolor=ACCENT2, borderwidth=0)
+        style.configure("TScrollbar", background=ACCENT_LT, troughcolor=BG2, arrowcolor=FG, borderwidth=2, relief="raised")
 
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=(8,0))
         self.tab_gen    = ttk.Frame(self.notebook)
-        self.tab_micro  = ttk.Frame(self.notebook)
         self.tab_config = ttk.Frame(self.notebook)
-        self.notebook.add(self.tab_gen,    text="  📋 Generador  ")
-        self.notebook.add(self.tab_micro,  text="  🧪 Gestión Micro  ")
-        self.notebook.add(self.tab_config, text="  ⚙ Configuración  ")
-        # Botón Acerca de — esquina superior derecha
-        about_btn = tk.Button(root, text="ℹ  Acerca de",
-            bg="#255F96", fg="white", relief="flat",
-            font=("Segoe UI", 8), cursor="hand2",
-            command=self._open_about, padx=8, pady=3)
+        
+        # 1. Cargar las imágenes
+        img_gen = self._cargar_imagen("home.png", (18, 18))
+        img_cfg = self._cargar_imagen("config.png", (18, 18))
+        img_inf = self._cargar_imagen("info.png", (16, 16))
+        
+        # 2. Configurar las pestañas (si la imagen existe, la pone, si no, solo el texto)
+        kw_gen = {"text": "  Generador  "}
+        if img_gen: kw_gen.update({"image": img_gen, "compound": tk.LEFT})
+            
+        kw_cfg = {"text": "  Configuración  "}
+        if img_cfg: kw_cfg.update({"image": img_cfg, "compound": tk.LEFT})
+
+        self.notebook.add(self.tab_gen, **kw_gen)
+        self.notebook.add(self.tab_config, **kw_cfg)
+        
+        # 3. Botón Acerca de (con estilo Burbuja Frutiger Aero)
+        kw_info = {"text": " Acerca de", "bg": "#3498DB", "fg": "white", 
+                   "relief": "raised", "borderwidth": 2, "font": ("Segoe UI", 8, "bold"), 
+                   "cursor": "hand2", "command": self._open_about, "padx": 8, "pady": 3}
+        if img_inf: kw_info.update({"image": img_inf, "compound": tk.LEFT})
+            
+        about_btn = tk.Button(root, **kw_info)
         about_btn.place(relx=1.0, rely=0.0, anchor="ne", x=-4, y=4)
 
         self._build_generator_tab()
-        self._build_micro_tab()
         self._build_config_tab()
 
         # Barra de progreso (encima del status bar)
@@ -1982,50 +2130,83 @@ class COAGeneratorApp:
             font=("Segoe UI", 9, "bold"), anchor=tk.E, padx=10)
         self.work_label.pack(side=tk.RIGHT)
 
+        # ====== AQUÍ SE CARGA EL TEMA GUARDADO ======
+        self._aplicar_tema(config.get("tema_visual", "Frutiger Aero"))
+
+        # --- ATAJOS DE TECLADO ---
+        self.root.bind("<Control-o>", lambda e: self.select_pdf())
+        self.root.bind("<Control-O>", lambda e: self.select_pdf())
+        self.root.bind("<Control-g>", lambda e: self.generate_coas() if self.generate_button['state'] == tk.NORMAL else None)
+        self.root.bind("<Control-G>", lambda e: self.generate_coas() if self.generate_button['state'] == tk.NORMAL else None)
+        self.root.bind("<Control-n>", lambda e: self.reset_all())
+        self.root.bind("<Control-N>", lambda e: self.reset_all())
+
+    def _copiar_resumen_portapapeles(self):
+        """Copia una línea formateada con los datos del embarque para Teams/Email."""
+        emb = self.edit_embarque.get().strip() or "S/E"
+        po = self.edit_po.get().strip() or "S/PO"
+        cnt = self.edit_contenedor.get().strip() or "S/C"
+        cli = self.edit_cliente.get().strip() or "S/CL"
+        texto = f"Embarque: {emb} | PO: {po} | Contenedor: {cnt} | Cliente: {cli}"
+        
+        self.root.clipboard_clear()
+        self.root.clipboard_append(texto)
+        messagebox.showinfo("Copiado", f"Resumen copiado al portapapeles:\n\n{texto}")
+
     def _open_about(self):
         """Ventana Acerca de."""
         win = tk.Toplevel(self.root)
         win.title("Acerca de")
-        win.geometry("420x250")
+        win.transient(self.root)
+        win.geometry("460x250")
         win.resizable(False, False)
-        win.configure(bg="#C8DFF0")
+        win.configure(bg="#D4E6F1")
         win.grab_set()
         win.update_idletasks()
-        x = self.root.winfo_x() + (self.root.winfo_width()  - 420) // 2
+        x = self.root.winfo_x() + (self.root.winfo_width()  - 460) // 2
         y = self.root.winfo_y() + (self.root.winfo_height() - 250) // 2
         win.geometry(f"+{x}+{y}")
 
         tk.Label(win, text="Generador de COAs",
-            bg="#C8DFF0", fg="#0D2137",
+            bg="#D4E6F1", fg="#154360",
             font=("Segoe UI", 16, "bold")).pack(pady=(28, 8))
-        sep = tk.Frame(win, bg="#8AB4D4", height=1)
+        sep = tk.Frame(win, bg="#85C1E9", height=2)
         sep.pack(fill=tk.X, padx=40, pady=(0, 18))
         tk.Label(win,
-            text="Desarrollado por José Ibarra\nControl de Calidad — Exportación",
-            bg="#C8DFF0", fg="#2A4A6B",
-            font=("Segoe UI", 10), justify="center").pack(pady=(0, 10))
+            text="Desarrollado por José Pablo Ibarra\nAnalista de Aseguramiento de Calidad e Inocuidad.",
+            bg="#D4E6F1", fg="#21618C",
+            font=("Segoe UI", 10, "bold"), justify="center").pack(pady=(0, 10))
         tk.Label(win,
             text="Herramienta interna para generación de COAs\ny registro operativo.",
-            bg="#C8DFF0", fg="#255F96",
+            bg="#D4E6F1", fg="#154360",
             font=("Segoe UI", 9), justify="center").pack(pady=(0, 18))
         ttk.Button(win, text="Cerrar", command=win.destroy).pack(pady=12)
 
     def _apply_arrow_nav_main(self):
-        """Registra navegación con flechas en los campos editables de la ventana principal."""
+        """Registra navegación con flechas y auto-selección de texto en campos editables."""
         entries = []
+        
+        # Función que selecciona todo el texto al hacer clic
+        def _seleccionar_todo(event):
+            event.widget.select_range(0, tk.END)
+            event.widget.icursor(tk.END)
+
         def _collect(w):
             if isinstance(w, (ttk.Entry, tk.Entry)):
                 try:
                     if w.winfo_viewable():
                         entries.append(w)
+                        # Vincular el evento de recibir foco al clic o TAB
+                        w.bind("<FocusIn>", _seleccionar_todo) 
                 except Exception:
                     pass
             for child in w.winfo_children():
                 _collect(child)
+                
         _collect(self.root)
         if entries:
             register_arrow_nav(entries)
-        # Re-registrar cada vez que se cargue un PDF (campos de calidad cambian)
+        # Re-registrar cada vez que se cargue un PDF
         self.root.after(2000, self._apply_arrow_nav_main)
 
     def _build_generator_tab(self):
@@ -2035,7 +2216,7 @@ class COAGeneratorApp:
 
         vsb = ttk.Scrollbar(outer, orient="vertical")
         self._gen_canvas = tk.Canvas(outer, yscrollcommand=vsb.set,
-                                     highlightthickness=0, bg="#C8DFF0",
+                                     highlightthickness=0, bg="#D4E6F1", # Fondo celeste Frutiger Aero
                                      bd=0)
         vsb.config(command=self._gen_canvas.yview)
         vsb.pack(side=tk.RIGHT, fill=tk.Y)
@@ -2056,7 +2237,9 @@ class COAGeneratorApp:
             w = e.widget
             while w:
                 if isinstance(w, tk.Canvas):
-                    w.yview_scroll(int(-1*(e.delta/120)), "units")
+                    bbox = w.bbox("all")
+                    if bbox and bbox[3] > w.winfo_height():
+                        w.yview_scroll(int(-1*(e.delta/120)), "units")
                     return
                 try:
                     w = w.master
@@ -2074,18 +2257,19 @@ class COAGeneratorApp:
         s1.pack(fill=tk.X, **PAD)
         row1 = ttk.Frame(s1)
         row1.pack(fill=tk.X)
-        ttk.Button(row1, text="📂  Seleccionar PDF",
-                   command=self.select_pdf).pack(side=tk.LEFT, padx=(0,6))
-        self.view_pdf_button = ttk.Button(row1, text="👁  Ver PDF",
-                   command=self.open_selected_pdf, state=tk.DISABLED)
+        
+        self.btn_sel_pdf = self._crear_boton_icono(row1, "Seleccionar PDF", "folder.png", self.select_pdf, emoji="📂")
+        self.btn_sel_pdf.pack(side=tk.LEFT, padx=(0,6))
+        
+        self.view_pdf_button = self._crear_boton_icono(row1, "Ver PDF", "view.png", self.open_selected_pdf, state=tk.DISABLED, emoji="👁")
         self.view_pdf_button.pack(side=tk.LEFT, padx=(0,10))
+        
         self.pdf_label = ttk.Label(row1, textvariable=self.pdf_path,
-                   foreground="#255F96", font=("Segoe UI", 9, "italic"))
+                   foreground="#21618C", font=("Segoe UI", 9, "italic"))
         self.pdf_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        # Botón limpiar — pequeño, a la derecha
-        ttk.Button(row1, text="✖  Nueva carga",
-                   command=self.reset_all,
-                   style="Small.TButton").pack(side=tk.RIGHT, padx=(6,0))
+        
+        btn_clear = self._crear_boton_icono(row1, "Nueva carga", "clear.png", self.reset_all, style="Small.TButton", size=(16,16), emoji="✖")
+        btn_clear.pack(side=tk.RIGHT, padx=(6,0))
 
         # ── Paso 2 ──────────────────────────────────────────────────────
         s2 = ttk.LabelFrame(main, text="  2 · Cargar Datos", padding=(12,8))
@@ -2093,17 +2277,19 @@ class COAGeneratorApp:
         s2.pack(fill=tk.X, **PAD)
         row2 = ttk.Frame(s2)
         row2.pack(fill=tk.X)
-        self.process_button = ttk.Button(row2, text="⬇  Cargar Datos del PDF",
-                   command=self.process_pdf, state=tk.DISABLED)
+        
+        self.process_button = self._crear_boton_icono(row2, "Cargar Datos del PDF", "load.png", self.process_pdf, state=tk.DISABLED, emoji="⬇")
         self.process_button.pack(side=tk.LEFT, padx=(0,12))
+        
         self.summary_text = tk.Text(s2, height=4, state=tk.DISABLED,
-                   background="#D8EAF5", relief=tk.FLAT,
-                   font=("Consolas", 9), fg="#0D2137",
+                   background="#EAF2F8", relief=tk.SUNKEN, borderwidth=2,
+                   font=("Consolas", 9), fg="#154360",
                    padx=8, pady=6, wrap=tk.NONE)
         self.summary_text.pack(fill=tk.X, pady=(8,0))
 
         # ── Paso 2.5 ────────────────────────────────────────────────────
         self.edit_embarque   = tk.StringVar()
+        self.edit_fecha      = tk.StringVar()
         self.edit_cliente    = tk.StringVar()
         self.edit_po         = tk.StringVar()
         self.edit_contenedor = tk.StringVar()
@@ -2112,12 +2298,12 @@ class COAGeneratorApp:
         self.edit_palletized = tk.StringVar(value="pallet")
 
         self.s25 = ttk.LabelFrame(main, text="  2.5 · Verificar y Corregir Datos", padding=(12,8))
-        # NO se hace pack aquí — se muestra en process_pdf
 
         grid25 = ttk.Frame(self.s25)
         grid25.pack(fill=tk.X, pady=(0,4))
         campos = [
             ("Embarque:",      self.edit_embarque),
+            ("Fecha Emb.:",    self.edit_fecha),
             ("Cliente:",       self.edit_cliente),
             ("PO Number:",     self.edit_po),
             ("Contenedor:",    self.edit_contenedor),
@@ -2129,7 +2315,7 @@ class COAGeneratorApp:
             col = (i % 3) * 2
             row = i // 3
             ttk.Label(grid25, text=lbl, anchor="e",
-                      font=("Segoe UI", 9), foreground="#2A4A6B").grid(
+                      font=("Segoe UI", 9), foreground="#21618C").grid(
                 row=row, column=col, sticky=tk.E, padx=(8,4), pady=4)
             e = ttk.Entry(grid25, textvariable=var, width=22)
             e.grid(row=row, column=col+1, sticky=tk.EW, padx=(0,10), pady=4)
@@ -2140,10 +2326,11 @@ class COAGeneratorApp:
         pal_row = ttk.Frame(self.s25)
         pal_row.pack(anchor=tk.W, padx=6, pady=(0,6))
         ttk.Label(pal_row, text="Tipo de carga:",
-                  foreground="#2A4A6B").pack(side=tk.LEFT, padx=(0,6))
+                  foreground="#21618C").pack(side=tk.LEFT, padx=(0,6))
         ttk.Combobox(pal_row, textvariable=self.edit_palletized,
                      values=["pallet", "floor", "slipsheet"],
                      state="readonly", width=14).pack(side=tk.LEFT)
+        self._crear_boton_icono(pal_row, "Copiar Resumen", "copy.png", self._copiar_resumen_portapapeles, style="Small.TButton", size=(14,14), emoji="📋").pack(side=tk.LEFT, padx=(10,0))
 
         self.brix_ph_frame = ttk.LabelFrame(self.s25,
                      text="  Brix, pH y Calidad por Producto", padding=(8,6))
@@ -2152,8 +2339,6 @@ class COAGeneratorApp:
         self.quality_formato = {}
         self.quality_vars    = {}
 
-        # Registrar navegación con flechas en los campos de Paso 2.5
-        # (se llama después del pack vía after)
         self.root.after(200, self._apply_arrow_nav_main)
 
         # ── Paso 3 ──────────────────────────────────────────────────────
@@ -2169,10 +2354,12 @@ class COAGeneratorApp:
         s4.pack(fill=tk.X, **PAD)
         row4 = ttk.Frame(s4)
         row4.pack(fill=tk.X)
-        ttk.Button(row4, text="📁  Seleccionar Carpeta",
-                   command=self.select_output_folder).pack(side=tk.LEFT, padx=(0,10))
+        
+        btn_out = self._crear_boton_icono(row4, "Seleccionar Carpeta", "folder2.png", self.select_output_folder, emoji="📁")
+        btn_out.pack(side=tk.LEFT, padx=(0,10))
+        
         ttk.Label(row4, textvariable=self.output_folder,
-                  foreground="#255F96",
+                  foreground="#21618C",
                   font=("Segoe UI", 9, "italic")).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # ── Paso 5 ──────────────────────────────────────────────────────
@@ -2181,18 +2368,12 @@ class COAGeneratorApp:
         s5.pack(fill=tk.X, **PAD)
         row5 = ttk.Frame(s5)
         row5.pack(fill=tk.X)
-        self.micro_button = ttk.Button(row5, text="🔬  Ingresar / Revisar Microbiología",
-                   command=self.open_micro_dialog, state=tk.DISABLED)
+        
+        self.micro_button = self._crear_boton_icono(row5, "Ingresar / Revisar Microbiología", "micro.png", self.open_micro_dialog, state=tk.DISABLED, emoji="🔬")
         self.micro_button.pack(side=tk.LEFT, padx=(0,12))
-        self.micro_manage_button = ttk.Button(
-            row5,
-            text="🧪  Gestión Microbiológica (PDF)",
-            command=self.open_micro_management,
-            state=tk.DISABLED
-        )
-        self.micro_manage_button.pack(side=tk.LEFT, padx=(0,12))
+        
         self.micro_status_label = ttk.Label(row5, text="Sin resultados ingresados.",
-                   foreground="#2A4A6B", font=("Segoe UI", 9, "italic"))
+                   foreground="#21618C", font=("Segoe UI", 9, "italic"))
         self.micro_status_label.pack(side=tk.LEFT)
 
         # ── Paso 6 ──────────────────────────────────────────────────────
@@ -2201,92 +2382,31 @@ class COAGeneratorApp:
         s6.pack(fill=tk.X, **PAD)
         row6a = ttk.Frame(s6)
         row6a.pack(fill=tk.X, pady=(0,6))
-        self.generate_button = ttk.Button(row6a, text="✅  Generar COAs",
-                   command=self.generate_coas, state=tk.DISABLED,
-                   style="Accent.TButton")
+        
+        self.generate_button = self._crear_boton_icono(row6a, "Generar COAs", "generate.png", self.generate_coas, state=tk.DISABLED, style="Accent.TButton", size=(28,28), emoji="✅")
         self.generate_button.pack(side=tk.LEFT, padx=(0,8))
-        self.open_file_button   = ttk.Button(row6a, text="📄 Abrir COA",
-                   command=self.open_last_file)
-        self.open_folder_button = ttk.Button(row6a, text="📂 Abrir Carpeta",
-                   command=self.open_output_folder)
+        
+        self.open_file_button = self._crear_boton_icono(row6a, "Abrir COA", "doc.png", self.open_recent_files_menu, emoji="📄")
+        self.open_folder_button = self._crear_boton_icono(row6a, "Abrir Carpeta", "folder_open.png", self.open_output_folder, emoji="📂")
+        
+        # NUEVA: Barra de Progreso Verde (Frutiger Aero Style)
+        style = ttk.Style()
+        style.configure("Green.Horizontal.TProgressbar", background="#2ECC71", troughcolor="#EAF2F8")
+        self.progress_bar = ttk.Progressbar(s6, orient="horizontal", mode="determinate", style="Green.Horizontal.TProgressbar")
+        self.progress_bar.pack(fill=tk.X, pady=(8,4), padx=6)
+
         row6b = ttk.Frame(s6)
         row6b.pack(fill=tk.X)
-        ttk.Button(row6b, text="📋 Ver Registro",
-                   command=self.open_registro).pack(side=tk.LEFT, padx=(0,6))
+        
+        btn_reg = self._crear_boton_icono(row6b, "Ver Registro", "registry.png", self.open_registro, emoji="📋")
+        btn_reg.pack(side=tk.LEFT, padx=(0,6))
+
 
     def _show_step_25(self):
         """Muestra el paso 2.5 siempre entre el paso 2 y el paso 3."""
         if self.s25.winfo_manager():
             self.s25.pack_forget()
         self.s25.pack(fill=tk.X, padx=10, pady=4, after=self.summary_text.master)
-
-    def _build_micro_tab(self):
-        PAD = dict(padx=10, pady=6)
-        main = ttk.Frame(self.tab_micro)
-        main.pack(fill=tk.BOTH, expand=True)
-
-        top = ttk.LabelFrame(main, text="  Gestión Microbiológica (independiente del COA)  ", padding=(12, 8))
-        top.pack(fill=tk.X, **PAD)
-
-        self.micro_mgmt_cliente = tk.StringVar()
-        self.micro_mgmt_producto = tk.StringVar()
-        self.micro_mgmt_lotes = tk.StringVar()
-        self.micro_mgmt_pdf_paths = []
-
-        row1 = ttk.Frame(top)
-        row1.pack(fill=tk.X, pady=3)
-        ttk.Label(row1, text="Cliente:").pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Entry(row1, textvariable=self.micro_mgmt_cliente, width=42).pack(side=tk.LEFT)
-
-        row2 = ttk.Frame(top)
-        row2.pack(fill=tk.X, pady=3)
-        ttk.Label(row2, text="Producto (manual):").pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Entry(row2, textvariable=self.micro_mgmt_producto, width=42).pack(side=tk.LEFT)
-
-        row3 = ttk.Frame(top)
-        row3.pack(fill=tk.X, pady=3)
-        ttk.Label(row3, text="Lotes (coma):").pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Entry(row3, textvariable=self.micro_mgmt_lotes, width=42).pack(side=tk.LEFT)
-
-        row4 = ttk.Frame(top)
-        row4.pack(fill=tk.X, pady=3)
-        ttk.Button(row4, text="📄 Seleccionar PDF(s) de laboratorio", command=self._pick_micro_pdfs).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(row4, text="🧹 Limpiar PDF(s)", command=self._clear_micro_pdfs).pack(side=tk.LEFT)
-
-        self.micro_mgmt_pdf_label = ttk.Label(
-            top,
-            text="Sin PDF cargados. Puedes trabajar manualmente con Producto + Lotes.",
-            foreground="#2A4A6B",
-            font=("Segoe UI", 9, "italic")
-        )
-        self.micro_mgmt_pdf_label.pack(anchor=tk.W, pady=(4, 0))
-
-        actions = ttk.Frame(main)
-        actions.pack(fill=tk.X, **PAD)
-        ttk.Button(actions, text="🧪 Abrir gestor microbiológico", style="Accent.TButton",
-                   command=self.open_micro_management).pack(side=tk.LEFT)
-        ttk.Label(actions,
-                  text="Puedes abrir sin PDF: editarás manualmente; con PDF: precarga y fusión.",
-                  foreground="#2A4A6B", font=("Segoe UI", 9, "italic")).pack(side=tk.LEFT, padx=12)
-
-    def _pick_micro_pdfs(self):
-        paths = filedialog.askopenfilenames(
-            title="Selecciona PDF(s) de microbiología",
-            filetypes=[("PDF files", "*.pdf")],
-            initialdir=config.get("pdf_folder", "")
-        )
-        if not paths:
-            return
-        self.micro_mgmt_pdf_paths = list(paths)
-        self.micro_mgmt_pdf_label.configure(
-            text=f"{len(self.micro_mgmt_pdf_paths)} PDF(s) seleccionados."
-        )
-
-    def _clear_micro_pdfs(self):
-        self.micro_mgmt_pdf_paths = []
-        self.micro_mgmt_pdf_label.configure(
-            text="Sin PDF cargados. Puedes trabajar manualmente con Producto + Lotes."
-        )
 
     def _set_template_for_product(self, producto, path, auto=False):
         if not path:
@@ -2298,6 +2418,10 @@ class COAGeneratorApp:
         self.product_widgets[producto]['path'] = path
         self.product_widgets[producto]['label_var'].set(texto)
         self.product_widgets[producto]['button'].configure(style="Success.TButton")
+
+        if 'preview_btn' in self.product_widgets[producto]:
+            self.product_widgets[producto]['preview_btn'].configure(state=tk.NORMAL)
+
         cliente_actual = self.all_data.get("general_info", {}).get("cliente", "")
         if is_camerican(cliente_actual):
             self._refresh_camerican_fields(producto, path)
@@ -2358,6 +2482,23 @@ class COAGeneratorApp:
                    command=lambda: QualityFormatEditor(self.root)).grid(
             row=1, column=1, sticky=tk.W, padx=10)
         ttk.Separator(outer, orient="horizontal").pack(fill=tk.X, pady=12)
+
+        
+        # NUEVA SECCIÓN: Gestión de Base de Datos
+        db_f = ttk.Frame(outer)
+        db_f.pack(fill=tk.X, pady=(0, 10))
+        ttk.Label(db_f, text="Base de Datos:",
+                  font=("Segoe UI", 9, "bold"), foreground="#21618C").grid(
+            row=0, column=0, sticky=tk.W, pady=5)
+            
+        btn_importar = self._crear_boton_icono(db_f, "Importar / Restaurar Historial Micro", "folder2.png", self._importar_historial_micro, emoji="📥")
+        btn_importar.grid(row=0, column=1, sticky=tk.W, padx=10)
+
+        btn_backup = self._crear_boton_icono(db_f, "Restaurar Backups Automáticos", "backup.png", self._abrir_ventana_restaurar, emoji="⏱")
+        btn_backup.grid(row=0, column=2, sticky=tk.W, padx=10)
+
+        ttk.Separator(outer, orient="horizontal").pack(fill=tk.X, pady=12)
+        
         bot_row = ttk.Frame(outer)
         bot_row.pack(anchor=tk.W)
         ttk.Button(bot_row, text="Guardar Configuracion",
@@ -2366,7 +2507,26 @@ class COAGeneratorApp:
         self.config_status_label = ttk.Label(bot_row, text="", foreground="#1E7C42",
                                              font=("Segoe UI", 9, "bold"))
         self.config_status_label.pack(side=tk.LEFT)
-
+    # Selector y Botón de Tema Visual
+        ttk.Separator(outer, orient="horizontal").pack(fill=tk.X, pady=12)
+        row_theme = ttk.Frame(outer)
+        row_theme.pack(fill=tk.X)
+        
+        ttk.Label(row_theme, text="Paleta de Colores:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 10))
+        
+        self.tema_var = tk.StringVar(value=config.get("tema_visual", "Frutiger Aero"))
+        combo_tema = ttk.Combobox(row_theme, textvariable=self.tema_var, values=[
+            "Frutiger Aero", "Modo Oscuro Pro", "Cyberpunk Naranja", 
+            "Rojo Carmesí Soft", "Naranja Atardecer", "Celeste Menta", 
+            "Azul GitHub Light", "Nordic Slate"
+        ], state="readonly", width=22)
+        combo_tema.pack(side=tk.LEFT, padx=(0, 10))
+        
+        # Botón 1: Vista previa rápida
+        ttk.Button(row_theme, text="Probar", command=lambda: self._aplicar_tema(self.tema_var.get(), guardar=False)).pack(side=tk.LEFT, padx=(0, 5))
+        
+        # Botón 2: Guardar por defecto
+        ttk.Button(row_theme, text="💾 Guardar Tema", command=lambda: self._aplicar_tema(self.tema_var.get(), guardar=True), style="Accent.TButton").pack(side=tk.LEFT)
     def _build_mapas_tab(self, parent):
         """Pestaña editable de mapas cliente-formato y marca-formato."""
         outer = ttk.Frame(parent)
@@ -2529,6 +2689,117 @@ class COAGeneratorApp:
         self.output_folder.set(config["output_folder"])
         self.config_status_label['text'] = "✔ Configuración guardada."
         self.check_if_ready_to_generate()
+    def _importar_historial_micro(self):
+        import shutil
+        from tkinter import filedialog, messagebox
+        
+        filepath = filedialog.askopenfilename(
+            title="Seleccionar archivo de Historial de Microbiología (.xlsx)",
+            filetypes=[("Excel files", "*.xlsx")]
+        )
+        if not filepath:
+            return
+            
+        confirm = messagebox.askyesno(
+            "Confirmar Importación", 
+            "Esto reemplazará tu base de datos de microbiología actual.\n\n"
+            "Se hará una copia de seguridad automática de tu base actual por seguridad.\n\n"
+            "¿Deseas continuar?"
+        )
+        
+        if confirm:
+            try:
+                # 1. Hacer respaldo del actual si existe
+                if os.path.exists(MICRO_HISTORY):
+                    backup_name = f"Historial_Microbiologia_BACKUP_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+                    shutil.copy2(MICRO_HISTORY, backup_name)
+                
+                # 2. Reemplazar con el nuevo archivo
+                shutil.copy2(filepath, MICRO_HISTORY)
+                
+                messagebox.showinfo("Éxito", "El historial de microbiología ha sido cargado correctamente.\n\nEl programa usará esta base de datos a partir de ahora.")
+            except Exception as e:
+                logging.error(f"Error importando historial micro: {e}")
+                messagebox.showerror("Error", f"No se pudo cargar el archivo.\nAsegúrate de no tener el Excel abierto.\n\nDetalle:\n{e}")
+    
+    def _abrir_ventana_restaurar(self):
+        import glob
+        import re
+        import shutil
+        from tkinter import messagebox
+        
+        backup_dir = os.path.join(APP_DIR, "_backups")
+        if not os.path.exists(backup_dir):
+            messagebox.showinfo("Sin backups", "No se encontró la carpeta de backups automáticos.")
+            return
+            
+        backups = glob.glob(os.path.join(backup_dir, "*.bak"))
+        if not backups:
+            messagebox.showinfo("Sin backups", "No hay backups guardados actualmente.")
+            return
+            
+        # Ordenar los backups del más nuevo al más viejo
+        backups.sort(key=os.path.getmtime, reverse=True)
+        
+        top = tk.Toplevel(self.root)
+        top.title("Bóveda de Backups Automáticos")
+        top.transient(self.root)
+        top.geometry("650x300")
+        top.configure(bg="#D4E6F1")
+        top.grab_set()
+        
+        ttk.Label(top, text="Selecciona la copia de seguridad que deseas restaurar:", font=("Segoe UI", 9, "bold"), background="#D4E6F1", foreground="#154360").pack(pady=10, padx=10, anchor="w")
+        
+        frame_lista = ttk.Frame(top)
+        frame_lista.pack(fill=tk.BOTH, expand=True, padx=10)
+        
+        scrollbar = ttk.Scrollbar(frame_lista)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        lista = tk.Listbox(frame_lista, yscrollcommand=scrollbar.set, font=("Consolas", 9), selectbackground="#3498DB")
+        lista.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.config(command=lista.yview)
+        
+        for b in backups:
+            fname = os.path.basename(b)
+            # Extraer fecha de modificación humana
+            mtime = datetime.fromtimestamp(os.path.getmtime(b)).strftime('%d/%m/%Y %H:%M:%S')
+            lista.insert(tk.END, f"{mtime}  |  {fname}")
+            
+        lista.selection_set(0)
+        
+        def _restaurar():
+            sel = lista.curselection()
+            if not sel: return
+            
+            b_path = backups[sel[0]]
+            b_name = os.path.basename(b_path)
+            
+            # Adivinar el nombre del archivo original quitando la fecha y el .bak
+            original_name = re.sub(r'_\d{8}_\d{6}_\d+(\.[^.]+)\.bak$', r'\1', b_name)
+            
+            confirm = messagebox.askyesno(
+                "Confirmar Restauración", 
+                f"¿Estás seguro de restaurar este archivo?\n\n"
+                f"Archivo que se recuperará: {original_name}\n"
+                f"Fecha del backup: {lista.get(sel[0]).split('|')[0].strip()}\n\n"
+                f"¡OJO! Esto sobrescribirá la versión actual de tu archivo."
+            )
+            
+            if confirm:
+                dest_path = os.path.join(APP_DIR, original_name)
+                try:
+                    shutil.copy2(b_path, dest_path)
+                    top.destroy()
+                    messagebox.showinfo("Éxito", f"El archivo '{original_name}' ha sido restaurado correctamente.\n\nSi restauraste la 'config', cierra y vuelve a abrir el programa para ver los cambios.")
+                except Exception as e:
+                    messagebox.showerror("Error", f"No se pudo restaurar (¿Quizás tienes el archivo abierto en Excel?):\n\n{e}")
+                    
+        btn_frame = ttk.Frame(top)
+        btn_frame.pack(fill=tk.X, pady=10, padx=10)
+        btn_frame.configure(style="TFrame")
+        ttk.Button(btn_frame, text="✅ Restaurar Seleccionado", command=_restaurar, style="Accent.TButton").pack(side=tk.RIGHT)
+        ttk.Button(btn_frame, text="Cancelar", command=top.destroy).pack(side=tk.RIGHT, padx=5)
 
     def open_selected_pdf(self):
         if not self.full_pdf_path: return
@@ -2567,61 +2838,118 @@ class COAGeneratorApp:
             messagebox.showerror("Error", f"No se pudo abrir la carpeta:\n{e}")
 
     def _build_quality_fields(self, producto):
-        """Construye dinámicamente los campos de defectos para el producto."""
+        """Construye los campos de defectos, soportando modo manual y modo plantilla (Camerican)"""
         fmt_nombre = self.quality_formato.get(producto, tk.StringVar()).get()
-        fmt        = config["quality_formats"].get(fmt_nombre, {})
-        params     = fmt.get("parametros", [])
-        ncols      = fmt.get("columnas", 2)
 
-        # Buscar el frame de campos del producto
+        # Encontrar frames
         parent_frame = None
+        brix_frame = None
         for w in self.brix_ph_frame.winfo_children():
-            if hasattr(w, "_quality_fields_frame"):
-                # Verificar que es el producto correcto buscando el título del LabelFrame
-                if w.cget("text").startswith(producto[:50]):
-                    parent_frame = w._quality_fields_frame
-                    break
-        if parent_frame is None:
-            return
+            if hasattr(w, "_quality_fields_frame") and w.cget("text").startswith(producto[:50]):
+                parent_frame = w._quality_fields_frame
+                brix_frame = getattr(w, "_brix_frame", None)
+                break
+        if not parent_frame: return
 
-        for w in parent_frame.winfo_children():
-            w.destroy()
+        # Limpiar Frames
+        for w in parent_frame.winfo_children(): w.destroy()
         self.quality_vars[producto] = {}
+        if brix_frame:
+            for w in brix_frame.winfo_children(): w.destroy()
+            self.brix_ph_vars[producto] = {}
 
-        # Encabezado columnas
-        header = ttk.Frame(parent_frame)
-        header.pack(fill=tk.X, padx=4)
-        ttk.Label(header, text="Parámetro", width=30, anchor="w",
-                  font=("Helvetica", 8, "bold")).pack(side=tk.LEFT)
-        if ncols == 3:
-            ttk.Label(header, text="Limit", width=12, anchor="center",
-                      font=("Helvetica", 8, "bold")).pack(side=tk.LEFT, padx=(0,4))
-        ttk.Label(header, text="Results", width=10, anchor="center",
-                  font=("Helvetica", 8, "bold")).pack(side=tk.LEFT)
+        if fmt_nombre == "* Plantilla (Camerican) *":
+            # --- MODO LECTURA DE PLANTILLA ---
+            tdata = getattr(self, "camerican_template_data", {}).get(producto, {})
+            cam_brix_labels = tdata.get("brix_labels", [])
+            cam_frutas = tdata.get("frutas", [])
+            cam_params = tdata.get("params", [])
+            cam_defaults = tdata.get("defaults", {})
+            cam_limits = tdata.get("limits", {})
 
-        ttk.Separator(parent_frame, orient="horizontal").pack(fill=tk.X, padx=4, pady=2)
+            # Brix/pH Dinámico
+            if not cam_brix_labels:
+                ttk.Label(brix_frame, text="Asigna una plantilla en el Paso 3 para leer Brix/pH", foreground="#21618C").pack(side=tk.LEFT)
+            else:
+                brix_ph_cam = {}
+                for label_orig, _ in cam_brix_labels:
+                    v = tk.StringVar()
+                    brix_ph_cam[label_orig] = v
+                    ttk.Label(brix_frame, text=label_orig + ":", anchor="e").pack(side=tk.LEFT, padx=(0,4))
+                    ttk.Entry(brix_frame, textvariable=v, width=8).pack(side=tk.LEFT, padx=(0,12))
+                self.brix_ph_vars[producto] = {"camerican": brix_ph_cam}
 
-        for param in params:
-            nombre  = param["nombre"]
-            defecto = param.get("defecto", "")
-            limit   = param.get("limit", "")
+            # Matriz de Defectos
+            if not cam_params:
+                ttk.Label(parent_frame, text="Asigna una plantilla en el Paso 3 para leer los defectos.", foreground="#21618C").pack(pady=4)
+            else:
+                ttk.Label(parent_frame, text="Resultados de Defectos (Auto-leídos):", font=("Helvetica", 8, "bold")).pack(anchor=tk.W, pady=(4,2))
+                cam_frame = ttk.Frame(parent_frame)
+                cam_frame.pack(fill=tk.X)
+                ttk.Label(cam_frame, text="Parámetro", width=22, font=("Helvetica", 8, "bold")).grid(row=0, column=0, padx=2, sticky="w")
+                for ci, fruta in enumerate(cam_frutas):
+                    ttk.Label(cam_frame, text=fruta, width=12, font=("Helvetica", 8, "bold")).grid(row=0, column=ci+1, padx=2)
+                cam_matrix = {}
+                for ri, param in enumerate(cam_params):
+                    ttk.Label(cam_frame, text=param, width=22, anchor="w").grid(row=ri+1, column=0, padx=2, pady=1, sticky="w")
+                    cam_matrix[param] = {}
+                    for ci, fruta in enumerate(cam_frutas):
+                        v = tk.StringVar(value=cam_defaults.get(param, {}).get(fruta, ""))
+                        cam_matrix[param][fruta] = v
+                        entry = ttk.Entry(cam_frame, textvariable=v, width=10)
+                        entry.grid(row=ri+1, column=ci+1, padx=2, pady=1)
 
-            row = ttk.Frame(parent_frame)
-            row.pack(fill=tk.X, padx=4, pady=1)
-            ttk.Label(row, text=nombre, width=30, anchor="w").pack(side=tk.LEFT)
+                        lim_num, lim_tipo, lim_txt = cam_limits.get(param, {}).get(fruta, (None, None, ""))
+                        def _make_validator(e, sv, ln, lt2):
+                            def _check(*_):
+                                val_txt = sv.get().strip()
+                                if ln is None or lt2.lower() in ("none", "n/a", "na", ""):
+                                    e.configure(foreground="black"); return
+                                import re
+                                m = re.search(r"(\d+\.?\d*)", val_txt)
+                                if not m: e.configure(foreground="black"); return
+                                try: e.configure(foreground="red" if float(m.group(1)) > ln else "black")
+                                except: e.configure(foreground="black")
+                            sv.trace_add("write", _check)
+                            _check()
+                        _make_validator(entry, v, lim_num, lim_txt)
+                self.quality_vars[producto] = {"__camerican_matrix__": cam_matrix, "__frutas__": cam_frutas}
+        else:
+            # --- MODO MANUAL (FORMATO NORMAL) ---
+            brix_var = tk.StringVar()
+            ph_var   = tk.StringVar()
+            ttk.Label(brix_frame, text="Average Brix:", width=16, anchor="e").pack(side=tk.LEFT, padx=(0,4))
+            ttk.Entry(brix_frame, textvariable=brix_var, width=10).pack(side=tk.LEFT, padx=(0,16))
+            ttk.Label(brix_frame, text="Average pH:", width=14, anchor="e").pack(side=tk.LEFT, padx=(0,4))
+            ttk.Entry(brix_frame, textvariable=ph_var, width=10).pack(side=tk.LEFT)
+            self.brix_ph_vars[producto] = {"brix": brix_var, "ph": ph_var}
+
+            fmt = config["quality_formats"].get(fmt_nombre, {})
+            params = fmt.get("parametros", [])
+            ncols = fmt.get("columnas", 2)
+
+            header = ttk.Frame(parent_frame)
+            header.pack(fill=tk.X, padx=4)
+            ttk.Label(header, text="Parámetro", width=30, anchor="w", font=("Helvetica", 8, "bold")).pack(side=tk.LEFT)
             if ncols == 3:
-                ttk.Label(row, text=limit, width=12, anchor="center",
-                          foreground="#2A4A6B").pack(side=tk.LEFT, padx=(0,4))
-            var = tk.StringVar(value=defecto)
-            ttk.Entry(row, textvariable=var, width=10).pack(side=tk.LEFT)
-            self.quality_vars[producto][nombre] = var
+                ttk.Label(header, text="Limit", width=12, anchor="center", font=("Helvetica", 8, "bold")).pack(side=tk.LEFT, padx=(0,4))
+            ttk.Label(header, text="Results", width=10, anchor="center", font=("Helvetica", 8, "bold")).pack(side=tk.LEFT)
+            ttk.Separator(parent_frame, orient="horizontal").pack(fill=tk.X, padx=4, pady=2)
 
-        # Botón para agregar parámetro extra
-        add_row = ttk.Frame(parent_frame)
-        add_row.pack(anchor=tk.W, padx=4, pady=(4,0))
-        ttk.Button(add_row, text="+ Agregar parámetro",
-                   command=lambda p=producto, pf=parent_frame, n=ncols:
-                   self._add_quality_param(p, pf, n)).pack(side=tk.LEFT)
+            for param in params:
+                nombre = param["nombre"]
+                row = ttk.Frame(parent_frame)
+                row.pack(fill=tk.X, padx=4, pady=1)
+                ttk.Label(row, text=nombre, width=30, anchor="w").pack(side=tk.LEFT)
+                if ncols == 3:
+                    ttk.Label(row, text=param.get("limit", ""), width=12, anchor="center", foreground="#21618C").pack(side=tk.LEFT, padx=(0,4))
+                var = tk.StringVar(value=param.get("defecto", ""))
+                ttk.Entry(row, textvariable=var, width=10).pack(side=tk.LEFT)
+                self.quality_vars[producto][nombre] = var
+
+            add_row = ttk.Frame(parent_frame)
+            add_row.pack(anchor=tk.W, padx=4, pady=(4,0))
+            self._crear_boton_icono(add_row, "Agregar parámetro", "add.png", lambda p=producto, pf=parent_frame, n=ncols: self._add_quality_param(p, pf, n), style="Small.TButton", emoji="+").pack(side=tk.LEFT)
 
     def _add_quality_param(self, producto, parent_frame, ncols):
         """Agrega un campo de parámetro extra al final de la lista."""
@@ -2756,12 +3084,30 @@ class COAGeneratorApp:
         except Exception as e:
             messagebox.showerror("Error", f"No se pudo abrir el registro:\n{e}")
 
-    def open_last_file(self):
-        if not self.last_generated_file: return
+    def open_recent_files_menu(self):
+        """Muestra un menú desplegable si se generaron múltiples COAs."""
+        if not hasattr(self, "last_generated_files") or not self.last_generated_files:
+            if self.last_generated_file:
+                self.open_last_file()
+            else:
+                messagebox.showinfo("Abrir COA", "Aún no has generado archivos en esta sesión.")
+            return
+
+        menu = tk.Menu(self.root, tearoff=0)
+        for fpath in self.last_generated_files:
+            fname = os.path.basename(fpath)
+            menu.add_command(label=f"📄 {fname}", command=lambda p=fpath: self._open_file_path(p))
+        
+        x = self.open_file_button.winfo_rootx()
+        y = self.open_file_button.winfo_rooty() + self.open_file_button.winfo_height()
+        menu.tk_popup(x, y)
+
+    def _open_file_path(self, path):
+        """Abre un archivo de disco de forma segura."""
         try:
-            if sys.platform == "win32":    os.startfile(self.last_generated_file)
-            elif sys.platform == "darwin": subprocess.Popen(["open", self.last_generated_file])
-            else:                          subprocess.Popen(["xdg-open", self.last_generated_file])
+            if sys.platform == "win32":    os.startfile(path)
+            elif sys.platform == "darwin": subprocess.Popen(["open", path])
+            else:                          subprocess.Popen(["xdg-open", path])
         except Exception as e:
             messagebox.showerror("Error", f"No se pudo abrir el archivo:\n{e}")
 
@@ -2777,7 +3123,15 @@ class COAGeneratorApp:
             self.check_if_ready_to_generate()
 
     def process_pdf(self):
+        """Procesa el PDF mostrando feedback visual de carga para evitar la sensación de congelamiento."""
         self.clear_products()
+        
+        # 1. Feedback visual: cambiar cursor a reloj de arena y desactivar botón temporalmente
+        self.root.config(cursor="watch")
+        self.process_button['state'] = tk.DISABLED
+        self.status_label['text'] = "Extrayendo información del PDF... Por favor espere."
+        self.root.update_idletasks()
+
         try:
             self.all_data = extract_data_from_pdf(self.full_pdf_path)
             if not self.all_data.get("products"):
@@ -2800,148 +3154,71 @@ class COAGeneratorApp:
             self.view_pdf_button['state'] = tk.NORMAL
         except Exception as e:
             messagebox.showerror("Error Crítico", f"Error al procesar el PDF:\n{e}")
+        finally:
+            # 2. Restaurar cursor y estado del botón SIEMPRE
+            self.root.config(cursor="")
+            self.process_button['state'] = tk.NORMAL
 
     def _fill_editable_fields(self):
-        """Precarga los campos editables con los datos extraídos del PDF."""
+        """Precarga los campos editables y siempre muestra el selector de formato."""
         info = self.all_data.get("general_info", {})
         self.edit_embarque.set(info.get("embarque", ""))
+        self.edit_fecha.set(info.get("fecha_embarque", ""))
         self.edit_cliente.set(info.get("cliente", ""))
         self.edit_po.set(info.get("po", ""))
         self.edit_contenedor.set(info.get("contenedor", ""))
         self.edit_sello.set(info.get("sello", ""))
         self.edit_recorder.set(info.get("recorder", ""))
-        # Detectar palletized desde load_type extraído
         load_raw = info.get("load_type", "")
-        tipo     = detect_palletized(load_raw) or "pallet"
-        self.edit_palletized.set(tipo)
+        self.edit_palletized.set(detect_palletized(load_raw) or "pallet")
 
-        # Construir campos Brix/pH + selector calidad + defectos por producto
         for w in self.brix_ph_frame.winfo_children():
             w.destroy()
+            
         self.brix_ph_vars    = {}
         self.quality_formato = {}
         self.quality_vars    = {}
+        self.camerican_template_data = {} 
+        
         productos = sorted(set(p["producto"] for p in self.all_data.get("products", [])))
-        quality_names = list(config["quality_formats"].keys())
-
         cliente_actual = self.all_data.get("general_info", {}).get("cliente", "")
         es_camerican   = is_camerican(cliente_actual)
 
         for i, prod in enumerate(productos):
-            # Separador por producto
-            sep = ttk.LabelFrame(self.brix_ph_frame,
-                                 text=prod[:50], padding=6)
+            sep = ttk.LabelFrame(self.brix_ph_frame, text=prod[:50], padding=6)
             sep.pack(fill=tk.X, pady=4, padx=4)
 
+            # Frame Brix / pH
+            row_bp = ttk.Frame(sep)
+            row_bp.pack(fill=tk.X, pady=(0,4))
+            sep._brix_frame = row_bp 
+
+            # Frame Selector
+            row_fmt = ttk.Frame(sep)
+            row_fmt.pack(fill=tk.X, pady=(0,4))
+
+            # Obtener lista y ordenarla alfabéticamente
+            opciones = sorted(list(config["quality_formats"].keys()), key=lambda x: x.lower())
             if es_camerican:
-                # ── MODO CAMERICAN ──────────────────────────────────────────
-                # Leer labels de Brix/pH desde el template
-                # Intentar leer template si ya fue asignado en Paso 3
-                template_path = self.product_widgets.get(prod, {}).get("path", "")
-                cam_brix_labels = []
-                cam_frutas      = []
-                cam_params      = []
-                if template_path and os.path.exists(template_path):
-                    try:
-                        tdoc = Document(template_path)
-                        cam_brix_labels = read_camerican_brix_labels(tdoc)
-                        cam_frutas, cam_params, _, cam_defaults, cam_limits = read_camerican_defect_structure(tdoc)
-                    except Exception as e:
-                        logging.warning(f"Camerican read error: {e}")
-                        cam_defaults = {}
-                        cam_limits   = {}
+                opciones.insert(0, "* Plantilla (Camerican) *")
 
-                # Campos Brix/pH dinámicos
-                brix_ph_cam = {}
-                row_bp = ttk.Frame(sep)
-                row_bp.pack(fill=tk.X, pady=(0,4))
-                for label_orig, label_key in cam_brix_labels:
-                    v = tk.StringVar()
-                    brix_ph_cam[label_orig] = v
-                    ttk.Label(row_bp, text=label_orig + ":", anchor="e",
-                              width=max(20, len(label_orig)+2)).pack(side=tk.LEFT, padx=(0,4))
-                    ttk.Entry(row_bp, textvariable=v, width=8).pack(side=tk.LEFT, padx=(0,12))
+            auto_fmt = "* Plantilla (Camerican) *" if es_camerican else _detect_quality_format(prod, cliente_actual)
+            fmt_var = tk.StringVar(value=auto_fmt if auto_fmt in opciones else (opciones[0] if opciones else ""))
+            self.quality_formato[prod] = fmt_var
 
-                self.brix_ph_vars[prod] = {"camerican": brix_ph_cam}
+            ttk.Label(row_fmt, text="Formato calidad:", width=16, anchor="e").pack(side=tk.LEFT, padx=(0,4))
+            fmt_combo = ttk.Combobox(row_fmt, textvariable=fmt_var, values=opciones, state="readonly", width=28)
+            fmt_combo.pack(side=tk.LEFT, padx=(0,8))
+            
+            self._crear_boton_icono(row_fmt, "Cargar campos", "load.png", lambda p=prod: self._build_quality_fields(p), style="Small.TButton", size=(14,14), emoji="🔄").pack(side=tk.LEFT)
 
-                # Tabla de defectos Camerican
-                if cam_frutas and cam_params:
-                    ttk.Label(sep, text="Resultados de Defectos (average):",
-                              font=("Helvetica", 8, "bold")).pack(anchor=tk.W, pady=(4,2))
-                    cam_frame = ttk.Frame(sep)
-                    cam_frame.pack(fill=tk.X)
-                    ttk.Label(cam_frame, text="Parámetro", width=22,
-                              font=("Helvetica", 8, "bold")).grid(row=0, column=0, padx=2, sticky="w")
-                    for ci, fruta in enumerate(cam_frutas):
-                        ttk.Label(cam_frame, text=fruta, width=12,
-                                  font=("Helvetica", 8, "bold")).grid(row=0, column=ci+1, padx=2)
-                    cam_matrix = {}
-                    for ri, param in enumerate(cam_params):
-                        ttk.Label(cam_frame, text=param, width=22,
-                                  anchor="w").grid(row=ri+1, column=0, padx=2, pady=1, sticky="w")
-                        cam_matrix[param] = {}
-                        for ci, fruta in enumerate(cam_frutas):
-                            default_val = cam_defaults.get(param, {}).get(fruta, "")
-                            v = tk.StringVar(value=default_val)
-                            cam_matrix[param][fruta] = v
-                            entry = ttk.Entry(cam_frame, textvariable=v, width=10)
-                            entry.grid(row=ri+1, column=ci+1, padx=2, pady=1)
-                            lim_num, lim_tipo, lim_txt = cam_limits.get(param, {}).get(fruta, (None, None, ""))
-                            def _make_v2(e, sv, ln, lt2):
-                                def _chk(*_):
-                                    vt = sv.get().strip()
-                                    if ln is None or lt2.lower() in ("none","n/a","na",""):
-                                        e.configure(foreground="black"); return
-                                    m2 = re.search(r"(\d+\.?\d*)", vt)
-                                    if not m2:
-                                        e.configure(foreground="black"); return
-                                    try:
-                                        e.configure(foreground="red" if float(m2.group(1)) > ln else "black")
-                                    except Exception:
-                                        e.configure(foreground="black")
-                                sv.trace_add("write", _chk); _chk()
-                            _make_v2(entry, v, lim_num, lim_txt)
-                    self.quality_vars[prod]    = {"__camerican_matrix__": cam_matrix,
-                                                   "__frutas__": cam_frutas}
-                    self.quality_formato[prod] = tk.StringVar(value="__camerican__")
-                else:
-                    self.quality_vars[prod]    = {}
-                    self.quality_formato[prod] = tk.StringVar(value="")
+            # Frame Defectos
+            fields_frame = ttk.Frame(sep)
+            fields_frame.pack(fill=tk.X)
+            sep._quality_fields_frame = fields_frame
+            self.quality_vars[prod] = {}
 
-            else:
-                # ── MODO NORMAL ─────────────────────────────────────────────
-                # Fila Brix + pH
-                row_bp = ttk.Frame(sep)
-                row_bp.pack(fill=tk.X, pady=(0,4))
-                brix_var = tk.StringVar()
-                ph_var   = tk.StringVar()
-                ttk.Label(row_bp, text="Average Brix:", width=16, anchor="e").pack(side=tk.LEFT, padx=(0,4))
-                ttk.Entry(row_bp, textvariable=brix_var, width=10).pack(side=tk.LEFT, padx=(0,16))
-                ttk.Label(row_bp, text="Average pH:", width=14, anchor="e").pack(side=tk.LEFT, padx=(0,4))
-                ttk.Entry(row_bp, textvariable=ph_var, width=10).pack(side=tk.LEFT)
-                self.brix_ph_vars[prod] = {"brix": brix_var, "ph": ph_var}
-
-                # Fila selector formato calidad
-                row_fmt = ttk.Frame(sep)
-                row_fmt.pack(fill=tk.X, pady=(0,4))
-                auto_fmt = _detect_quality_format(prod)
-                fmt_var = tk.StringVar(value=auto_fmt if auto_fmt else (quality_names[0] if quality_names else ""))
-                self.quality_formato[prod] = fmt_var
-                ttk.Label(row_fmt, text="Formato calidad:", width=16, anchor="e").pack(side=tk.LEFT, padx=(0,4))
-                fmt_combo = ttk.Combobox(row_fmt, textvariable=fmt_var,
-                                         values=quality_names, state="readonly", width=24)
-                fmt_combo.pack(side=tk.LEFT, padx=(0,8))
-                ttk.Button(row_fmt, text="Cargar campos",
-                           command=lambda p=prod: self._build_quality_fields(p)).pack(side=tk.LEFT)
-
-                # Frame para campos de defectos
-                fields_frame = ttk.Frame(sep)
-                fields_frame.pack(fill=tk.X)
-                sep._quality_fields_frame = fields_frame
-                self.quality_vars[prod] = {}
-
-                # Cargar campos automáticamente con el primer formato
-                self._build_quality_fields(prod)
+            self._build_quality_fields(prod)
 
     def update_summary_text(self):
         self.summary_text.config(state=tk.NORMAL)
@@ -2950,6 +3227,7 @@ class COAGeneratorApp:
         self.summary_text.insert(tk.END,
             f"Cliente:    {info.get('cliente', 'No encontrado')}\n"
             f"Embarque:   {info.get('embarque', 'No encontrado')}\n"
+            f"Fecha Emb.: {info.get('fecha_embarque', 'No encontrada')}\n"
             f"PO Número:  {info.get('po', 'No encontrado')}\n"
             f"Contenedor: {info.get('contenedor', 'No encontrado')}"
         )
@@ -2970,6 +3248,19 @@ class COAGeneratorApp:
             return True
         return False
 
+    def _get_available_templates(self):
+        """Retorna un diccionario {nombre_relativo: ruta_completa} de los templates .docx."""
+        folder = config.get("template_folder", "")
+        if not folder or not os.path.isdir(folder):
+            return {}
+        templates = {}
+        for root_dir, _, files in os.walk(folder):
+            for f in files:
+                if f.lower().endswith(".docx") and not f.startswith("~$"):
+                    rel = os.path.relpath(os.path.join(root_dir, f), folder)
+                    templates[rel] = os.path.join(root_dir, f)
+        return templates
+    
     def _find_template_auto(self, producto):
         """Busca recursivamente un template que coincida con producto/cliente.
         Si el producto es un mix, busca Template_Mix en la carpeta del cliente."""
@@ -3019,19 +3310,59 @@ class COAGeneratorApp:
         return best_path if best_score >= 4 else ""
 
     def add_product_widget(self, producto):
-        pf = ttk.Frame(self.products_frame)
-        pf.pack(fill=tk.X, pady=2)
+        # Contenedor principal para este producto y su resumen
+        prod_container = ttk.Frame(self.products_frame)
+        prod_container.pack(fill=tk.X, pady=4)
+
+        # Fila superior: Botón de asignación, Ojito y Etiqueta
+        top_row = ttk.Frame(prod_container)
+        top_row.pack(fill=tk.X)
+        
         nombre = producto[:40] + ("..." if len(producto) > 40 else "")
-        btn = ttk.Button(pf, text=f"Asignar Plantilla para '{nombre}'",
+        btn = ttk.Button(top_row, text=f"Asignar Plantilla para '{nombre}'",
                          command=lambda p=producto: self.select_template(p))
         btn.pack(side=tk.LEFT)
+        
+        # --- NUEVO: BOTÓN DE PREVISUALIZACIÓN (OJITO) ---
+        btn_prev = self._crear_boton_icono(
+            top_row, "", "view.png",
+            lambda p=producto: self._preview_template(p),
+            style="Small.TButton", size=(16, 16), emoji="👁️"
+        )
+        btn_prev.pack(side=tk.LEFT, padx=(4, 6))
+        btn_prev.configure(state=tk.DISABLED) # Se activa solo cuando hay ruta válida
+
+        # Selector desplegable directo de plantillas
+        tmps = self._get_available_templates()
+        if tmps:
+            combo_var = tk.StringVar(value="-- Seleccionar Plantilla --")
+            combo = ttk.Combobox(top_row, textvariable=combo_var, values=list(tmps.keys()), state="readonly", width=28)
+            combo.pack(side=tk.LEFT, padx=(0, 6))
+            combo.bind("<<ComboboxSelected>>", lambda e, p=producto, t=tmps, cv=combo_var: self._set_template_for_product(p, t[cv.get()]))
+        
         lv = tk.StringVar(value="Buscando plantilla...")
-        lbl = ttk.Label(pf, textvariable=lv, foreground="#2A4A6B")
-        lbl.pack(side=tk.LEFT, padx=10)
+        lbl = ttk.Label(top_row, textvariable=lv, font=("Segoe UI", 9, "bold"))
+        lbl.pack(side=tk.LEFT, padx=5)
+        
         self.product_widgets[producto] = {
             'button': btn, 'label_var': lv, 'path': '',
+            'preview_btn': btn_prev,
             'micro_formato': list(config["micro_formats"].keys())[0]
         }
+
+        # Resumen de lotes y fechas debajo del botón
+        df = [p for p in self.all_data.get('products', []) if p['producto'] == producto]
+        if df:
+            lotes_unicos = list(dict.fromkeys(p['lote'] for p in df))
+            fechas_unicas = list(dict.fromkeys(p['fecha_produccion'] for p in df if p['fecha_produccion']))
+            try:
+                total_cajas = sum(float(p['cantidad']) for p in df if p['cantidad'].replace('.', '', 1).isdigit())
+            except:
+                total_cajas = 0
+            
+            texto_resumen = f"📦 Lotes: {', '.join(lotes_unicos)}  |  📅 Fechas: {', '.join(fechas_unicas)}  |  📊 Total: {int(total_cajas)} cajas"
+            ttk.Label(prod_container, text=texto_resumen, font=("Segoe UI", 8, "italic")).pack(anchor=tk.W, padx=5, pady=(2, 0))
+
         # Intentar auto-detectar template
         auto_path = self._find_template_auto(producto)
         if auto_path:
@@ -3048,85 +3379,43 @@ class COAGeneratorApp:
         if path:
             self._set_template_for_product(producto, path)
 
-    def _refresh_camerican_fields(self, producto, template_path):
-        """Reconstruye los campos Brix/defectos Camerican cuando se asigna el template."""
+    def _preview_template(self, producto):
+        """Abre directamente la plantilla Word asignada al producto."""
+        path = self.product_widgets.get(producto, {}).get('path', '')
+        if not path or not os.path.exists(path):
+            messagebox.showwarning("Sin Plantilla", f"No hay una plantilla asignada o válida para '{producto}'.")
+            return
         try:
-            tdoc            = Document(template_path)
+            if sys.platform == "win32":    os.startfile(path)
+            elif sys.platform == "darwin": subprocess.Popen(["open", path])
+            else:                          subprocess.Popen(["xdg-open", path])
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo abrir la plantilla Word:\n{e}")        
+
+    def _refresh_camerican_fields(self, producto, template_path):
+        """Lee silenciosamente la plantilla y actualiza si está en modo Camerican."""
+        try:
+            tdoc = Document(template_path)
             cam_brix_labels = read_camerican_brix_labels(tdoc)
             cam_frutas, cam_params, _, cam_defaults, cam_limits = read_camerican_defect_structure(tdoc)
+            
+            if not hasattr(self, "camerican_template_data"):
+                self.camerican_template_data = {}
+                
+            self.camerican_template_data[producto] = {
+                "brix_labels": cam_brix_labels,
+                "frutas": cam_frutas,
+                "params": cam_params,
+                "defaults": cam_defaults,
+                "limits": cam_limits
+            }
         except Exception as e:
             logging.warning(f"_refresh_camerican_fields error: {e}")
             return
 
-        for child in self.brix_ph_frame.winfo_children():
-            if hasattr(child, 'cget') and child.cget('text').strip() == producto[:50].strip():
-                for w in child.winfo_children():
-                    w.destroy()
-
-                # Campos Brix/pH
-                brix_ph_cam = {}
-                row_bp = ttk.Frame(child)
-                row_bp.pack(fill=tk.X, pady=(0,4))
-                for label_orig, _ in cam_brix_labels:
-                    v = tk.StringVar()
-                    brix_ph_cam[label_orig] = v
-                    ttk.Label(row_bp, text=label_orig + ":", anchor="e",
-                              width=max(20, len(label_orig)+2)).pack(side=tk.LEFT, padx=(0,4))
-                    ttk.Entry(row_bp, textvariable=v, width=8).pack(side=tk.LEFT, padx=(0,12))
-                self.brix_ph_vars[producto] = {"camerican": brix_ph_cam}
-
-                # Tabla de defectos con defaults y validación fuera de spec
-                if cam_frutas and cam_params:
-                    ttk.Label(child, text="Resultados de Defectos (average):",
-                              font=("Helvetica", 8, "bold")).pack(anchor=tk.W, pady=(4,2))
-                    cam_frame = ttk.Frame(child)
-                    cam_frame.pack(fill=tk.X)
-                    ttk.Label(cam_frame, text="Parámetro", width=22,
-                              font=("Helvetica", 8, "bold")).grid(row=0, column=0, padx=2, sticky="w")
-                    for ci, fruta in enumerate(cam_frutas):
-                        ttk.Label(cam_frame, text=fruta, width=12,
-                                  font=("Helvetica", 8, "bold")).grid(row=0, column=ci+1, padx=2)
-                    cam_matrix = {}
-                    for ri, param in enumerate(cam_params):
-                        ttk.Label(cam_frame, text=param, width=22,
-                                  anchor="w").grid(row=ri+1, column=0, padx=2, pady=1, sticky="w")
-                        cam_matrix[param] = {}
-                        for ci, fruta in enumerate(cam_frutas):
-                            default_val = cam_defaults.get(param, {}).get(fruta, "")
-                            v = tk.StringVar(value=default_val)
-                            cam_matrix[param][fruta] = v
-                            entry = ttk.Entry(cam_frame, textvariable=v, width=10)
-                            entry.grid(row=ri+1, column=ci+1, padx=2, pady=1)
-
-                            # Validación fuera de spec — cambiar color si supera límite
-                            lim_num, lim_tipo, lim_txt = cam_limits.get(param, {}).get(fruta, (None, None, ""))
-                            def _make_validator(e, sv, ln, lt, lt2):
-                                def _check(*_):
-                                    val_txt = sv.get().strip()
-                                    if ln is None or lt2.lower() in ("none", "n/a", "na", ""):
-                                        e.configure(foreground="black")
-                                        return
-                                    import re as _re3
-                                    m = re.search(r"(\d+\.?\d*)", val_txt)
-                                    if not m:
-                                        e.configure(foreground="black")
-                                        return
-                                    try:
-                                        val_num = float(m.group(1))
-                                        if val_num > ln:
-                                            e.configure(foreground="red")
-                                        else:
-                                            e.configure(foreground="black")
-                                    except Exception:
-                                        e.configure(foreground="black")
-                                sv.trace_add("write", _check)
-                                _check()
-                            _make_validator(entry, v, lim_num, lim_tipo, lim_txt)
-
-                    self.quality_vars[producto]    = {"__camerican_matrix__": cam_matrix,
-                                                       "__frutas__": cam_frutas}
-                    self.quality_formato[producto] = tk.StringVar(value="__camerican__")
-                break
+        # Refrescar los campos solo si el usuario tiene seleccionado el Modo Plantilla
+        if self.quality_formato.get(producto, tk.StringVar()).get() == "* Plantilla (Camerican) *":
+            self._build_quality_fields(producto)
 
     def clear_products(self):
         self.open_folder_button.pack_forget()
@@ -3143,7 +3432,6 @@ class COAGeneratorApp:
         self.summary_text.config(state=tk.DISABLED)
         self.generate_button['state'] = tk.DISABLED
         self.micro_button['state']    = tk.DISABLED
-        self.micro_manage_button['state'] = tk.DISABLED
         self.micro_status_label['text'] = "Sin resultados ingresados."
         self.micro_status_label['foreground'] = "#2A4A6B"
 
@@ -3232,7 +3520,6 @@ class COAGeneratorApp:
         if emb:
             self.work_label.config(text=f"  Trabajando en:  {emb}  ·  PO {po}  ")
         self.micro_button["state"] = tk.NORMAL
-        self.micro_manage_button["state"] = tk.NORMAL
         self.check_if_ready_to_generate()
         self.status_label["text"] = "  Sesion restaurada correctamente."
 
@@ -3272,10 +3559,15 @@ class COAGeneratorApp:
         self._gen_canvas.yview_moveto(0)
 
     def _set_step_done(self, step, done):
-        """Marca un paso como completo (verde) o pendiente (normal)."""
+        """Marca un paso como completo respetando ABSOLUTAMENTE el tema actual."""
+        if not hasattr(self, "_step_status"):
+            self._step_status = {}
+        self._step_status[step] = done
+
         frame = self._step_frames.get(step)
         if not frame:
             return
+            
         labels = {
             1: "  1 · Packing List",
             2: "  2 · Cargar Datos",
@@ -3285,16 +3577,19 @@ class COAGeneratorApp:
             6: "  6 · Generar Archivos",
         }
         base = labels.get(step, "")
+        
+        t = getattr(self, "current_theme_colors", None)
+        if not t:
+            return
+
+        style = ttk.Style()
         if done:
             frame.configure(text=base + "  \u2714")
             try:
-                style = ttk.Style()
-                style.configure(f"Done{step}.TLabelframe.Label",
-                    background="#C8DFF0", foreground="#1E7C42",
-                    font=("Segoe UI", 9, "bold"))
+                # Usa el color de éxito y el fondo completado del tema actual
+                style.configure(f"Done{step}.TLabelframe.Label", background=t["done_bg"], foreground=t["success"], font=("Segoe UI", 9, "bold"))
+                style.configure(f"Done{step}.TLabelframe", background=t["done_bg"], bordercolor=t["success"])
                 frame.configure(style=f"Done{step}.TLabelframe")
-                style.configure(f"Done{step}.TLabelframe",
-                    background="#C8DFF0", bordercolor="#1E7C42")
             except Exception:
                 pass
         else:
@@ -3305,39 +3600,49 @@ class COAGeneratorApp:
                 pass
 
     def check_if_ready_to_generate(self):
-        all_set = all(w['path'] for w in self.product_widgets.values())
+        # Evaluamos si AL MENOS UN producto tiene plantilla (any) en vez de TODOS (all)
+        any_set = any(w['path'] for w in self.product_widgets.values())
+        
         # Actualizar checkmarks
-        self._set_step_done(3, bool(all_set and self.product_widgets))
+        self._set_step_done(3, bool(any_set and self.product_widgets))
         self._set_step_done(4, bool(self.output_folder.get()))
         self._set_step_done(5, bool(self._micro_results))
-        if self.output_folder.get() and all_set and self.product_widgets:
+        
+        if self.output_folder.get() and any_set and self.product_widgets:
             self.generate_button['state'] = tk.NORMAL
             self.micro_button['state']    = tk.NORMAL
-            self.micro_manage_button['state'] = tk.NORMAL
-            self.status_label['text']     = "  \u2714 Listo para generar."
+            self.status_label['text']     = "  \u2714 Listo para generar (los productos sin plantilla serán omitidos)."
         else:
             self.generate_button['state'] = tk.DISABLED
-            self.micro_manage_button['state'] = tk.DISABLED
 
     def _prepare_lotes(self):
         """Agrupa lotes por producto. Llena _productos_lotes y _productos_agg."""
         self._productos_lotes = {}
         self._productos_agg   = {}
         for producto, widgets in self.product_widgets.items():
-            if not widgets['path']: continue
-            df = [p for p in self.all_data['products'] if p['producto'] == producto]
-            if not df: continue
-            agg = {}
-            for lot in df:
-                base = lot['lote'].split('-')[0]
-                try:    qty = float(lot['cantidad'])
-                except: qty = 0
-                if base not in agg:
-                    agg[base] = {'cantidad_total': qty, 'fecha_produccion': lot['fecha_produccion']}
-                else:
-                    agg[base]['cantidad_total'] += qty
-            self._productos_lotes[producto] = list(agg.keys())
-            self._productos_agg[producto]   = agg
+            try:
+                if not widgets['path']: continue
+                df = [p for p in self.all_data['products'] if p['producto'] == producto]
+                if not df: continue
+                agg = {}
+                for lot in df:
+                    base = lot['lote'].split('-')[0]
+                    try:    qty = float(lot['cantidad'])
+                    except: qty = 0
+                    if base not in agg:
+                        agg[base] = {'cantidad_total': qty, 'fecha_produccion': lot['fecha_produccion']}
+                    else:
+                        agg[base]['cantidad_total'] += qty
+                self._productos_lotes[producto] = list(agg.keys())
+                self._productos_agg[producto]   = agg
+            except Exception as e:
+                    import traceback
+                    logging.error(f"Error generando {producto}: {traceback.format_exc()}")
+                    messagebox.showerror(
+                        "Error en Producto", 
+                        f"Ocurrió un error al generar '{producto[:30]}':\n{e}\n\nEl programa continuará con los demás productos."
+                    )
+                    continue
 
     def open_micro_dialog(self):
         """Paso 5: abre la ventana de microbiología para ingresar o revisar."""
@@ -3370,130 +3675,81 @@ class COAGeneratorApp:
             self.micro_status_label['foreground'] = "green"
             self._set_step_done(5, True)
 
-    def open_micro_management(self):
-        """Gestión microbiológica separada: manual o con PDFs."""
-        pdf_paths = list(getattr(self, "micro_mgmt_pdf_paths", []))
-        cliente_actual = (self.micro_mgmt_cliente.get().strip()
-                          or self.all_data.get("general_info", {}).get("cliente", ""))
-        producto_manual = self.micro_mgmt_producto.get().strip()
-        lotes_manual = [l.strip() for l in self.micro_mgmt_lotes.get().split(",") if l.strip()]
-
-        all_blocks = []
-        for p in pdf_paths:
-            all_blocks.extend(_extract_micro_from_pdf(p))
-
-        productos_lotes, productos_formatos, prefill_results, meta = _merge_detected_micro_blocks(all_blocks) if all_blocks else ({}, {}, {}, {})
-
-        if producto_manual and lotes_manual:
-            canon = _canonical_product_name(producto_manual)
-            productos_lotes.setdefault(canon, [])
-            productos_lotes[canon].extend(lotes_manual)
-            productos_lotes[canon] = sorted(list(dict.fromkeys(productos_lotes[canon])))
-            productos_formatos.setdefault(canon, _detect_micro_format(cliente_actual, canon))
-            prefill_results.setdefault(canon, {})
-            for lt in lotes_manual:
-                prefill_results[canon].setdefault(lt, {})
-
-        if not productos_lotes:
-            messagebox.showwarning(
-                "Sin datos",
-                "No hay datos para gestionar.\n\nCarga PDF(s) o ingresa Producto + Lotes manualmente."
-            )
-            return
-
-        for prod in list(productos_formatos.keys()):
-            productos_formatos[prod] = _detect_micro_format(cliente_actual, prod)
-
-        micro_history = load_micro_history()
-        dialogo = MicrobiologyInputDialog(
-            self.root,
-            productos_lotes,
-            productos_formatos,
-            cliente_actual,
-            micro_history,
-            prefill_results=prefill_results,
-        )
-        self.root.wait_window(dialogo)
-        if not dialogo.confirmed:
-            return
-
-        nuevos = dialogo.get_results()
-        formatos = dialogo.get_formatos()
-
-        audit_rows = []
-        cambios = 0
-        for producto, lotes_map in nuevos.items():
-            fmt_nombre = formatos.get(producto, _detect_micro_format(cliente_actual, producto))
-            for lote, values in lotes_map.items():
-                hist_key = (cliente_actual.lower().strip(), _normalizar_producto(producto), lote)
-                hist = micro_history.get(hist_key, {})
-                final_values = dict(hist)
-                for k, v in values.items():
-                    if str(v).strip():
-                        final_values[k] = _normalize_micro_value(v)
-                src_files = ", ".join(meta.get((producto, lote), {}).get("sources", []))
-                diffs = []
-                for k, new_v in final_values.items():
-                    old_v = str(hist.get(k, "")).strip()
-                    new_v_s = str(new_v).strip()
-                    if old_v != new_v_s and k not in {"Cliente", "Producto", "Lote", "Fecha"}:
-                        diffs.append((k, old_v, new_v_s))
-
-                if hist and diffs:
-                    det = "\n".join(f"• {k}: '{o}' → '{n}'" for k, o, n in diffs[:8])
-                    ok = messagebox.askyesno(
-                        "Remuestreo detectado",
-                        f"Se detectaron cambios para:\n\nProducto: {producto}\nLote: {lote}\n\n{det}\n\n¿Fusionar y actualizar historial?"
-                    )
-                    if not ok:
-                        continue
-
-                for k, new_v in final_values.items():
-                    old_v = str(hist.get(k, "")).strip()
-                    new_v_s = str(new_v).strip()
-                    if old_v != new_v_s and k not in {"Cliente", "Producto", "Lote", "Fecha"}:
-                        cambios += 1
-                        audit_rows.append({
-                            "FechaHora": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
-                            "Cliente": cliente_actual,
-                            "ProductoOriginal": producto,
-                            "ProductoCanonico": _canonical_product_name(producto),
-                            "Lote": lote,
-                            "Formato": fmt_nombre,
-                            "Parametro": k,
-                            "ValorAnterior": old_v,
-                            "ValorNuevo": new_v_s,
-                            "OrigenPDF": src_files,
-                            "Motivo": "resample_merge",
-                        })
-                save_micro_history_record(cliente_actual, producto, lote, final_values, fmt_nombre)
-
-        if audit_rows:
-            append_micro_audit_rows(audit_rows)
-
-        self._micro_results = nuevos
-        self._micro_formatos = formatos
-        total = sum(1 for p in nuevos.values() for l in p.values() for v in l.values() if v)
-        self.micro_status_label['text'] = f"✔ Gestión micro: {total} campo(s), {cambios} cambio(s) auditado(s)."
-        self.micro_status_label['foreground'] = "green"
-        self._set_step_done(5, True)
-        messagebox.showinfo(
-            "Gestión microbiológica",
-            f"Proceso completado.\nCambios auditados: {cambios}."
-        )
-
     def _validar_antes_generar(self):
-        """Chequea que todo esté listo. Devuelve lista de problemas."""
+        """Chequea que todo esté listo. Devuelve lista de problemas, rechazos y campos vacíos."""
         problemas = []
         if not self.output_folder.get() or not os.path.isdir(self.output_folder.get()):
             problemas.append("\u26a0 Carpeta de destino no existe o no está configurada.")
+            
+        productos_omitidos = 0
         for prod, w in self.product_widgets.items():
             if not w['path']:
-                problemas.append(f"\u26a0 '{prod[:40]}': sin plantilla asignada.")
+                productos_omitidos += 1
             elif not os.path.exists(w['path']):
                 problemas.append(f"\u26a0 '{prod[:40]}': plantilla no encontrada en disco.")
+                
+        if productos_omitidos > 0:
+            problemas.append(f"\u2139 Información: Hay {productos_omitidos} producto(s) sin plantilla que NO se generarán.")
+            
         if not self.product_widgets:
             problemas.append("\u26a0 No hay productos cargados.")
+
+        # --- 1. VALIDACIÓN DE CALIDAD FUERA DE ESPECIFICACIONES (CAMERICAN) ---
+        for prod, q_vars in self.quality_vars.items():
+            fmt_calidad = self.quality_formato.get(prod, tk.StringVar()).get()
+            
+            if fmt_calidad == "* Plantilla (Camerican) *" and "__camerican_matrix__" in q_vars:
+                cam_limits = self.camerican_template_data.get(prod, {}).get("limits", {})
+                for param, f_dict in q_vars["__camerican_matrix__"].items():
+                    for fruta, var in f_dict.items():
+                        val_txt = var.get().strip()
+                        lim_num, _, lim_txt = cam_limits.get(param, {}).get(fruta, (None, None, ""))
+                        
+                        if lim_num is not None and lim_txt.lower() not in ("none", "n/a", "na", ""):
+                            m = re.search(r"(\d+\.?\d*)", val_txt)
+                            if m:
+                                try:
+                                    if float(m.group(1)) > lim_num:
+                                        problemas.append(f"🛑 RECHAZO DE CALIDAD ({prod[:20]}):\n   El parámetro '{param}' para {fruta} tiene {val_txt}, pero el límite máximo es {lim_txt}.")
+                                except:
+                                    pass
+
+        # --- 2. NUEVO: DETECCIÓN DE CAMPOS DE CALIDAD EN BLANCO ---
+        campos_vacios = []
+        for prod, q_vars in self.quality_vars.items():
+            fmt_calidad = self.quality_formato.get(prod, tk.StringVar()).get()
+            
+            # Revisar Brix y pH
+            brix_ph = self.brix_ph_vars.get(prod, {})
+            if "brix" in brix_ph and not brix_ph["brix"].get().strip():
+                campos_vacios.append(f"  • {prod[:25]}: Average Brix en blanco")
+            if "ph" in brix_ph and not brix_ph["ph"].get().strip():
+                campos_vacios.append(f"  • {prod[:25]}: Average pH en blanco")
+                
+            # Revisar Brix por label en Camerican
+            if "camerican" in brix_ph:
+                for lbl_orig, var in brix_ph["camerican"].items():
+                    if not var.get().strip():
+                        campos_vacios.append(f"  • {prod[:25]}: '{lbl_orig}' en blanco")
+
+            # Revisar parámetros de defectos
+            if fmt_calidad == "* Plantilla (Camerican) *" and "__camerican_matrix__" in q_vars:
+                for param, f_dict in q_vars["__camerican_matrix__"].items():
+                    for fruta, var in f_dict.items():
+                        if not var.get().strip():
+                            campos_vacios.append(f"  • {prod[:25]}: Defecto '{param}' ({fruta}) en blanco")
+            else:
+                for param, var in q_vars.items():
+                    if not param.startswith("__extra_") and not var.get().strip():
+                        campos_vacios.append(f"  • {prod[:25]}: Defecto '{param}' en blanco")
+
+        if campos_vacios:
+            if len(campos_vacios) > 5:
+                resumen_vacios = "\n".join(campos_vacios[:5]) + f"\n  ... y {len(campos_vacios)-5} campos más."
+            else:
+                resumen_vacios = "\n".join(campos_vacios)
+            problemas.append(f"⚠️ CAMPOS EN BLANCO EN CALIDAD:\n{resumen_vacios}")
+
         return problemas
 
     def generate_coas(self):
@@ -3682,13 +3938,24 @@ class COAGeneratorApp:
 
                 filename    = estilizar_nombre_archivo(embarque, general_info.get('po', 'S_PO'), producto)
                 output_path = os.path.join(self.output_folder.get(), filename)
-                doc.save(output_path)
+                guardado = False
+                while not guardado:
+                    try:
+                        doc.save(output_path)
+                        guardado = True
+                    except PermissionError:
+                        resp = messagebox.askretrycancel(
+                            "Archivo bloqueado",
+                            f"El archivo '{filename}' está abierto en Word.\n\nPor favor, ciérralo y haz clic en 'Reintentar'."
+                        )
+                        if not resp:
+                            raise Exception(f"Generación cancelada por el usuario (archivo {filename} abierto).")
                 generated_files += 1
                 generated_files_paths.append(output_path)
                 # Actualizar barra de progreso
                 pct = int(generated_files / max(len(self.product_widgets), 1) * 100)
                 self.progress_bar['value'] = pct
-                self.root.update_idletasks()
+                self.root.update()  # <-- EL TRUCO MAGICO ANTI-CONGELAMIENTO
 
                 registro_filas.append([
                     fecha_gen, embarque, cliente_actual,
@@ -3723,17 +3990,86 @@ class COAGeneratorApp:
 # ============================================================
 # PUNTO DE ENTRADA
 # ============================================================
+def aplicar_menu_click_derecho(root):
+    """Crea un menú de Copiar/Pegar y lo asigna al click derecho en todos los Entries."""
+    menu = tk.Menu(root, tearoff=0)
+    menu.add_command(label="Copiar", command=lambda: root.focus_get().event_generate("<<Copy>>"))
+    menu.add_command(label="Pegar", command=lambda: root.focus_get().event_generate("<<Paste>>"))
+    menu.add_command(label="Cortar", command=lambda: root.focus_get().event_generate("<<Cut>>"))
+
+    def mostrar_menu(e):
+        w = e.widget
+        if isinstance(w, (tk.Entry, ttk.Entry)):
+            w.focus_set()
+            menu.tk_popup(e.x_root, e.y_root)
+
+    root.bind_all("<Button-3>", mostrar_menu)  # Windows / Mac
+
+
+import json
+
+def inyectar_formatos_fuerza_bruta():
+    """Obliga a la app a guardar la lista completa de 38 formatos en el config que esté usando."""
+    fmt = {
+        "Mixes / Berries": {"descripcion": "Mix de frutas y berries en general", "columnas": 2, "parametros": [{"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": ""}, {"nombre": "Color variation", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Splits / Crumble", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}]},
+        "Mora": {"descripcion": "Mora (Blackberry)", "columnas": 2, "parametros": [{"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": ""}, {"nombre": "Color variation", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Splits", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}]},
+        "Arándano": {"descripcion": "Arándano (Blueberry)", "columnas": 2, "parametros": [{"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mould, sun damage", "defecto": "0.00"}, {"nombre": "Russet", "defecto": ""}, {"nombre": "Dehydration", "defecto": ""}, {"nombre": "Color Variation", "defecto": ""}, {"nombre": "Overmatured / crushed", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}, {"nombre": "Foreign Matter", "defecto": "0.00"}]},
+        "Cereza": {"descripcion": "Cereza (Cherry)", "columnas": 2, "parametros": [{"nombre": "Color Variation", "defecto": ""}, {"nombre": "Pits", "defecto": "0.00"}, {"nombre": "Stem / Stalks", "defecto": "0.00"}, {"nombre": "Mould, sun damage", "defecto": ""}, {"nombre": "Insect damage", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": "0.00"}, {"nombre": "Broken / Crumble", "defecto": ""}, {"nombre": "Blocked", "defecto": "0.00"}, {"nombre": "Foreign Material", "defecto": "0.00"}, {"nombre": "Vegetable Material", "defecto": "0.50"}]},
+        "Frutilla": {"columnas": 2, "descripcion": "Frutilla (Strawberry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem / Stalks", "limit": "", "defecto": ""}, {"nombre": "Mould, sun damage", "limit": "", "defecto": ""}, {"nombre": "Insect damage", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Blocked", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.50"}]},
+        "Frambuesa / Crumble": {"descripcion": "Frambuesa y crumble (3 columnas: Limit + Results)", "columnas": 3, "parametros": [{"nombre": "Stem", "limit": "1 unit", "defecto": ""}, {"nombre": "Foreign Vegetable Matter", "limit": "4 units", "defecto": ""}, {"nombre": "Foreign Matter", "limit": "None", "defecto": "None"}, {"nombre": "Insect Count", "limit": "2 per box", "defecto": ""}, {"nombre": "Larvae Count", "limit": "8 per kg", "defecto": ""}, {"nombre": "Whole and broken fruit", "limit": "<10%", "defecto": ""}]},
+        "Livemore Mix": {"columnas": 2, "descripcion": "Mixes de Livemore", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem / Stalks", "limit": "", "defecto": "0.00"}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Foreign Material ", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}]},
+        "Frambuesa": {"descripcion": "Frambuesa (2 columnas)", "columnas": 2, "parametros": [{"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Splits / Crumble", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}]},
+        "Arilos": {"descripcion": "Arilos (granada)", "columnas": 2, "parametros": [{"nombre": "Mold, Sun Damage", "defecto": "0.00"}, {"nombre": "Vegetal matter from fruits", "defecto": "0.00"}]},
+        "Palta": {"descripcion": "Palta (Avocado)", "columnas": 2, "parametros": [{"nombre": "Color Variation", "defecto": "0.00"}, {"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Pits", "defecto": ""}, {"nombre": "Mould, sun damage", "defecto": "0.00"}, {"nombre": "Overmatured and crushed", "defecto": ""}, {"nombre": "Broken and small pieces", "defecto": ""}, {"nombre": "Foreign Material", "defecto": "0.00"}, {"nombre": "Vegetal from fruit", "defecto": "0.00"}, {"nombre": "Insect Count", "defecto": "0.00"}]},
+        "Banana": {"descripcion": "Banana", "columnas": 2, "parametros": [{"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Splits", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}]},
+        "Dragon Fruit": {"descripcion": "Pitahaya / Dragon Fruit", "columnas": 2, "parametros": [{"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mould, sun damage", "defecto": "0.00"}, {"nombre": "Color Variation", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Broken / Small Pieces", "defecto": ""}, {"nombre": "Blocked", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}, {"nombre": "Foreign Matter", "defecto": "0.00"}]},
+        "Mango": {"descripcion": "Mango", "columnas": 2, "parametros": [{"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Blocked", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}]},
+        "Durazno": {"descripcion": "Durazno (Peach)", "columnas": 2, "parametros": [{"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Decay", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Splits", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": "0.00"}]},
+        "Piña": {"descripcion": "Piña (Pineapple)", "columnas": 2, "parametros": [{"nombre": "Decay", "defecto": ""}, {"nombre": "Mechanical, insect, mold, sun damage", "defecto": ""}, {"nombre": "Color variation", "defecto": ""}, {"nombre": "Overmatured / Crushed", "defecto": ""}, {"nombre": "Small pieces / Splits", "defecto": ""}, {"nombre": "Vegetable Matter", "defecto": ""}, {"nombre": "Foreign Matter", "defecto": ""}]},
+        "Uva Inabata": {"columnas": 2, "descripcion": "", "parametros": [{"nombre": "Caliber <15", "limit": "", "defecto": "0.00"}, {"nombre": "Color Variation / Inmaturity", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Mold Damage", "limit": "", "defecto": "0.00"}, {"nombre": "Russet", "limit": "", "defecto": ""}, {"nombre": "Skin", "limit": "", "defecto": "0.00"}, {"nombre": "Insect Damage", "limit": "", "defecto": ""}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal from fruits", "limit": "", "defecto": "0.00"}, {"nombre": "Broken", "limit": "", "defecto": ""}, {"nombre": "Dehydration", "limit": "", "defecto": ""}, {"nombre": "Splits", "limit": "", "defecto": ""}]},
+        "VLM Arándano": {"columnas": 2, "descripcion": "Arándano (Blueberry)", "parametros": [{"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Mechanical, insect, mold, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": ""}, {"nombre": "Dehydration", "limit": "", "defecto": ""}, {"nombre": "Russet", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Matter", "limit": "", "defecto": "0.00"}]},
+        "VLM Cereza": {"columnas": 2, "descripcion": "Cereza (Cherry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Pits", "limit": "", "defecto": ""}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Foreign material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}]},
+        "VLM Frambuesa": {"columnas": 2, "descripcion": "Frambuesa", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal Material", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Uncolored", "limit": "", "defecto": ""}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Broken and Crumble", "limit": "", "defecto": ""}, {"nombre": "Damage caused by mold, sun, or insect", "limit": "", "defecto": "0.00"}]},
+        "VLM Frutilla": {"columnas": 2, "descripcion": "Frutilla (Strawberry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem / Stalks", "limit": "", "defecto": "0.00"}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Blocked", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}]},
+        "VLM Mix": {"columnas": 2, "descripcion": "Mix Great Value", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem /Stalks", "limit": "", "defecto": "0.00"}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Foreign Material ", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}]},
+        "VLM Mora": {"columnas": 2, "descripcion": "Mora (Blackberry)", "parametros": [{"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Mechanical, insect, mold, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Splits", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Matter", "limit": "", "defecto": "0.00"}]},
+        "WP Arándano": {"columnas": 2, "descripcion": "Arándano (Blueberry)", "parametros": [{"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Russet", "limit": "", "defecto": ""}, {"nombre": "Dehydration", "limit": "", "defecto": ""}, {"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / crushed", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Matter", "limit": "", "defecto": "0.00"}]},
+        "WP Arilos": {"columnas": 2, "descripcion": "Arilos (granada)", "parametros": [{"nombre": "Mold, Sun Damage", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal matter from fruits", "limit": "", "defecto": "0.00"}]},
+        "WP Banana": {"columnas": 2, "descripcion": "Banana", "parametros": [{"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Splits", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}]},
+        "WP Cereza": {"columnas": 2, "descripcion": "Cereza (Cherry)", "parametros": [{"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / crushed", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Matter", "limit": "", "defecto": "0.00"}]},
+        "WP Dragon Fruit": {"columnas": 2, "descripcion": "Pitahaya / Dragon Fruit", "parametros": [{"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Small Pieces", "limit": "", "defecto": ""}, {"nombre": "Blocked", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Matter", "limit": "", "defecto": "0.00"}]},
+        "WP Durazno": {"columnas": 2, "descripcion": "Durazno (Peach)", "parametros": [{"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Splits", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}]},
+        "WP Frambuesa": {"columnas": 2, "descripcion": "Frambuesa (2 columnas)", "parametros": [{"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Splits / Crumble", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}]},
+        "WP Frutilla": {"columnas": 2, "descripcion": "Frutilla (Strawberry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem / Stalks", "limit": "", "defecto": "0.00"}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Blocked", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}]},
+        "WP Mango": {"columnas": 2, "descripcion": "Mango", "parametros": [{"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Insect, mold, sun Damage", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Blocked", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}]},
+        "WP Mix": {"columnas": 2, "descripcion": "Mix de frutas y berries en general", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Mould, sun damage, Blemish", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken And Crumble", "limit": "", "defecto": ""}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal Material", "limit": "", "defecto": "0.00"}]},
+        "WP Palta": {"columnas": 2, "descripcion": "Palta (Avocado)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": "0.00"}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Pits", "limit": "", "defecto": ""}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured and crushed", "limit": "", "defecto": ""}, {"nombre": "Broken and small pieces", "limit": "", "defecto": ""}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal from fruit", "limit": "", "defecto": "0.00"}, {"nombre": "Insect Count", "limit": "", "defecto": "0.00"}]},
+        "WP Piña": {"columnas": 2, "descripcion": "Piña (Pineapple)", "parametros": [{"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Mechanical, insect, mold, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Color variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Small pieces / Splits", "limit": "", "defecto": ""}, {"nombre": "Vegetable Matter", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Matter", "limit": "", "defecto": "0.00"}]},
+        "WW Arándano": {"columnas": 2, "descripcion": "Arándano (Blueberry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Out of Size <12 mm", "limit": "", "defecto": "0.00"}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / crushed", "limit": "", "defecto": ""}, {"nombre": "Broken Fruit", "limit": "", "defecto": ""}, {"nombre": "Dehydrate Fruit", "limit": "", "defecto": ""}, {"nombre": "Vegetal Material", "limit": "", "defecto": "0.00"}]},
+        "WW Cereza": {"columnas": 2, "descripcion": "Cereza (Cherry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Pits", "limit": "", "defecto": ""}, {"nombre": "Mould, sun damage", "limit": "", "defecto": "0.00"}, {"nombre": "Insect damage", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken / Crumble", "limit": "", "defecto": ""}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}]},
+        "WW Frambuesa": {"columnas": 2, "descripcion": "Frambuesa (2 columnas)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal Material", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Uncolored Fruit", "limit": "", "defecto": ""}, {"nombre": "Decay", "limit": "", "defecto": "0.00"}, {"nombre": "Broken and Crumble", "limit": "", "defecto": ""}, {"nombre": "Damage caused by mold, sun, or insect", "limit": "", "defecto": "0.00"}]},
+        "WW Frutilla": {"columnas": 2, "descripcion": "Frutilla (Strawberry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetable Material", "limit": "", "defecto": "0.00"}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Damage caused by mold, mechanical action,\nor insect", "limit": "", "defecto": "0.00"}]},
+        "WW Mix": {"columnas": 2, "descripcion": "Mix de frutas y berries en general", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Stem", "limit": "", "defecto": "0.00"}, {"nombre": "Mold, Sun Damage", "limit": "", "defecto": "0.00"}, {"nombre": "Damage caused by \nmechanical action, or insect", "limit": "", "defecto": "0.00"}, {"nombre": "Flat fruits", "limit": "", "defecto": ""}, {"nombre": "Overmature / Crushed", "limit": "", "defecto": ""}, {"nombre": "Broken and crumble", "limit": "", "defecto": ""}, {"nombre": "Foreign Material", "limit": "", "defecto": "0.00"}, {"nombre": "Vegetal Material", "limit": "", "defecto": "0.00"}]},
+        "WW Mora": {"columnas": 2, "descripcion": "Mora (Blackberry)", "parametros": [{"nombre": "Color Variation", "limit": "", "defecto": ""}, {"nombre": "Overmatured / Crushed", "limit": "", "defecto": ""}, {"nombre": "Stem", "defecto": "0.00"}, {"nombre": "Vegetal Material", "defecto": "0.00"}, {"nombre": "Foreign Material", "defecto": "0.00"}, {"nombre": "Inmaturity", "defecto": ""}]}
+    }
+    config["quality_formats"] = fmt
+    save_config(config)
+
 if __name__ == "__main__":
+    inyectar_formatos_fuerza_bruta()
+
     root = tk.Tk()
     root.title("Generador de COA - Control de Calidad")
     
-    # ESTA ES LA LÍNEA CLAVE:
     try:
         root.iconbitmap("ico.ico") 
     except:
-        pass # Si no encuentra el archivo, usa el de defecto para no dar error
+        pass
         
     app = COAGeneratorApp(root)
+    
+    aplicar_menu_click_derecho(root)
+    
     root.protocol("WM_DELETE_WINDOW", lambda: (app.save_session(), root.destroy()))
     session = app.load_session()
     if session:
