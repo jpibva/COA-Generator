@@ -193,12 +193,12 @@ class NacionalTab(ttk.Frame):
 
     @staticmethod
     def _buscar_excel():
-        """El más reciente entre el archivo configurado (OneDrive) y los 'Detalle_Despachos*' de Descargas."""
+        """El más reciente entre el archivo configurado (OneDrive) y los 'Detalle…Despachos*' de Descargas (con espacios o guiones)."""
         import glob
         c = cfg()
         cands = [c["excel_despachos"]] if c["excel_despachos"] and os.path.exists(c["excel_despachos"]) else []
         for carpeta in (os.path.join(os.path.expanduser("~"), "Downloads"), os.path.join(os.path.expanduser("~"), "Descargas")):
-            cands += glob.glob(os.path.join(carpeta, "Detalle_Despachos*.xls*"))
+            cands += glob.glob(os.path.join(carpeta, "Detalle*Despachos*.xls*"))
         cands = [p for p in cands if not os.path.basename(p).startswith("~$")]
         return max(cands, key=os.path.getmtime) if cands else ""
 
