@@ -22,6 +22,18 @@ Extras detectados en la revisión:
 - Las flechas ya no se capturan dentro de los combobox.
 - El log de errores ya no se borra en cada arranque.
 
-## Próximas ideas
+## Aplicadas en la versión 2.8
 
-Ver la sección de propuestas en el Pull Request de la versión 2.7.
+| Mejora | Estado |
+|---|---|
+| Revisión de cada plantilla antes de generar (etiquetas, tabla micro, tabla y filas de defectos, Brix) | Hecho |
+| Generación en segundo plano con progreso real; un error en un producto no corta los demás | Hecho |
+| Trazabilidad: usuario, plantilla y versión en `Registro_COAs.xlsx` | Hecho |
+| `Generador_COA.py` dividido en módulos | Hecho |
+| Packing lists de prueba con datos ficticios | Hecho |
+| GitHub Action: pruebas en cada push y `.exe` de Windows en cada versión | Hecho |
+| Alias de clientes para historiales y plantillas aprendidas | Hecho |
+| Historial de microbiología en SQLite, con migración y exportación a Excel | Hecho |
+| Log de errores rotativo | Hecho |
+
+Descartada: validación automática de microbiología contra límites (se revisa manualmente y se pide remuestreo).

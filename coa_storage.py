@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 from datetime import datetime
 
 from coa_formats import (
@@ -17,7 +18,11 @@ from coa_formats import (
 
 # Todas las rutas quedan ancladas a la carpeta del programa, para que abrir la
 # app desde otro directorio (acceso directo, terminal) no cree archivos sueltos.
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+# En el .exe de PyInstaller __file__ apunta a una carpeta temporal: usar la del ejecutable.
+if getattr(sys, "frozen", False):
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 COA_REGISTRY = "Registro_COAs.xlsx"
 SESSION_FILE = "session.json"

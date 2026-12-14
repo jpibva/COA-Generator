@@ -2552,7 +2552,7 @@ if __name__ == "__main__":
     root.title("Generador de COA - Control de Calidad")
     
     try:
-        root.iconbitmap("ico.ico") 
+        root.iconbitmap(os.path.join(APP_DIR, "ico.ico")) 
     except:
         pass
         

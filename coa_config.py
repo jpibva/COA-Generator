@@ -1,13 +1,11 @@
 """Configuración compartida por todos los módulos: versión, carpeta del programa, config y log."""
 
 import logging
-import os
 from logging.handlers import RotatingFileHandler
 
-from coa_storage import CONFIG_FILE, LOG_FILE, load_config
+from coa_storage import APP_DIR, CONFIG_FILE, LOG_FILE, load_config  # noqa: F401  (APP_DIR: carpeta del programa o del .exe)
 
 APP_VERSION = "2.8"
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Un único dict compartido: los editores lo modifican y todos los módulos ven el cambio.
 config = load_config(CONFIG_FILE)
