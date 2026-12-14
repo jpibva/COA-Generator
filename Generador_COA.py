@@ -14,6 +14,8 @@ import re
 import logging
 import traceback
 import getpass
+import queue
+import threading
 import subprocess
 import sys
 from datetime import datetime
@@ -28,6 +30,7 @@ from coa_formats import DEFAULT_BRAND_MAP, DEFAULT_CLIENT_MAP
 from coa_template_match import is_mix_text, score_template_candidate
 from coa_export import carpeta_embarque, docx_to_pdf
 from coa_busquedas import QualityHistoryDialog, ShipmentSearchDialog
+from coa_generacion import construir_documento, revisar_plantilla
 # Algunos nombres se re-exportan para compatibilidad (pruebas y scripts externos).
 from coa_pdf import (  # noqa: F401
     _parse_pdf_boxes, _parse_pdf_number, _parse_pdf_weight,
@@ -2155,6 +2158,23 @@ class COAGeneratorApp:
             problemas.append("\u26a0 No hay productos cargados.")
         activos = self._productos_con_plantilla()
 
+        # --- 0. REVISIÓN DE PLANTILLAS: que tengan dónde escribir cada dato ---
+        for prod in sorted(activos):
+            path = self.product_widgets[prod]['path']
+            if not os.path.exists(path):
+                continue
+            tipo_micro = None
+            if self._micro_results.get(prod):
+                fmt_micro = self._micro_formatos.get(prod, "")
+                tipo_micro = config["micro_formats"].get(fmt_micro, {}).get("tipo", "simple")
+            fmt_cal = self.quality_formato[prod].get() if prod in self.quality_formato else ""
+            con_valor = [k for k, v in self.quality_vars.get(prod, {}).items()
+                         if not k.startswith("__") and hasattr(v, "get") and v.get().strip()]
+            bp = self.brix_ph_vars.get(prod, {})
+            espera_brix = "brix" in bp and bool(bp["brix"].get().strip())
+            for p in revisar_plantilla(path, tipo_micro, fmt_cal, con_valor, espera_brix):
+                problemas.append(f"\U0001F4C4 Plantilla de '{prod[:30]}': {p}")
+
         # --- 1. VALIDACIÓN DE CALIDAD FUERA DE ESPECIFICACIONES (CAMERICAN) ---
         for prod, q_vars in self.quality_vars.items():
             if prod not in activos:
@@ -2218,6 +2238,8 @@ class COAGeneratorApp:
         return problemas
 
     def generate_coas(self):
+        if getattr(self, "_generando", False):
+            return
         # Validar antes de empezar
         problemas = self._validar_antes_generar()
         if problemas:
@@ -2229,249 +2251,265 @@ class COAGeneratorApp:
             )
             if not continuar:
                 return
-        self.status_label['text'] = "Generando archivos... por favor espere."
-        self.open_folder_button.pack_forget()
-        self.open_file_button.pack_forget()
-        # Mostrar barra de progreso
-        self.progress_bar.pack(fill=tk.X, side=tk.BOTTOM)
-        self.progress_bar['value'] = 0
-        self.root.update_idletasks()
+
+        usar_micro = bool(self._micro_results)
+        if not usar_micro:
+            usar_micro = messagebox.askyesno(
+                "Microbiología",
+                "No has ingresado resultados microbiológicos.\n\n"
+                "¿Deseas ingresarlos ahora antes de generar?\n\n"
+                "• Sí → Abre la ventana de ingreso\n"
+                "• No → Genera sin llenar microbiología"
+            )
+            if usar_micro:
+                self.open_micro_dialog()
+                usar_micro = bool(self._micro_results)
 
         try:
-            general_info   = self.all_data["general_info"]
-            # Usar valores editados en Paso 2.5 (si el usuario corrigió algo)
-            embarque       = self.edit_embarque.get().strip()  or general_info.get("embarque", "SIN_EMBARQUE")
-            cliente_actual = self.edit_cliente.get().strip()   or general_info.get("cliente", "")
-            # Actualizar general_info con los valores editados para que fill_all_tables los use
-            general_info = dict(general_info)
-            general_info["embarque"]   = embarque
-            general_info["cliente"]    = cliente_actual
-            general_info["po"]         = self.edit_po.get().strip()         or general_info.get("po", "")
-            general_info["contenedor"] = self.edit_contenedor.get().strip() or general_info.get("contenedor", "")
-            general_info["sello"]      = self.edit_sello.get().strip()      or general_info.get("sello", "")
-            general_info["recorder"]   = self.edit_recorder.get().strip()   or general_info.get("recorder", "")
-            general_info["palletized"] = self.edit_palletized.get()
+            ctx, jobs = self._recolectar_trabajos(usar_micro)
+        except Exception as e:
+            logging.error("Error preparando la generación:\n" + traceback.format_exc())
+            messagebox.showerror("Error", f"No se pudo preparar la generación:\n\n{e}")
+            return
+        if not jobs:
+            self.status_label['text'] = "Proceso finalizado. No hay productos con plantilla."
+            return
 
-            self._prepare_lotes()
+        # Interfaz en modo "trabajando"
+        self._generando = True
+        self.generate_button['state'] = tk.DISABLED
+        self.status_label['text'] = "Generando archivos... puedes seguir mirando la ventana."
+        self.open_folder_button.pack_forget()
+        self.open_file_button.pack_forget()
+        self.progress_bar['value'] = 0
+        self._gen_queue = queue.Queue()
+        self._gen_respuesta = {"evento": threading.Event(), "valor": False}
+        threading.Thread(target=self._worker_generacion, args=(ctx, jobs), daemon=True).start()
+        self.root.after(100, self._poll_generacion)
 
-            usar_micro = bool(self._micro_results)
-            if not usar_micro:
-                usar_micro = messagebox.askyesno(
-                    "Microbiología",
-                    "No has ingresado resultados microbiológicos.\n\n"
-                    "¿Deseas ingresarlos ahora antes de generar?\n\n"
-                    "• Sí → Abre la ventana de ingreso\n"
-                    "• No → Genera sin llenar microbiología"
-                )
-                if usar_micro:
-                    self.open_micro_dialog()
-                    usar_micro = bool(self._micro_results)
+    def _recolectar_trabajos(self, usar_micro):
+        """Hilo principal: copia todo lo que hay en pantalla a datos simples para el hilo de trabajo."""
+        general_info   = dict(self.all_data["general_info"])
+        embarque       = self.edit_embarque.get().strip() or general_info.get("embarque", "SIN_EMBARQUE")
+        cliente_actual = self.edit_cliente.get().strip()  or general_info.get("cliente", "")
+        general_info.update({
+            "embarque":   embarque,
+            "cliente":    cliente_actual,
+            "po":         self.edit_po.get().strip()         or general_info.get("po", ""),
+            "contenedor": self.edit_contenedor.get().strip() or general_info.get("contenedor", ""),
+            "sello":      self.edit_sello.get().strip()      or general_info.get("sello", ""),
+            "recorder":   self.edit_recorder.get().strip()   or general_info.get("recorder", ""),
+            "palletized": self.edit_palletized.get(),
+        })
+        self._prepare_lotes()
 
-            generated_files       = 0
-            generated_files_paths = []
-            registro_filas        = []
-            errores_pdf           = []
-            try:
-                usuario = getpass.getuser()
-            except Exception:
-                usuario = os.environ.get("USERNAME", "")
-            fecha_gen             = datetime.now().strftime("%d/%m/%Y %H:%M")
-            calidad_snapshot      = self._snapshot_calidad()
-            carpeta_salida        = self.output_folder.get()
-            if self.var_subcarpeta.get():
-                carpeta_salida = carpeta_embarque(carpeta_salida, embarque, cliente_actual)
+        try:
+            usuario = getpass.getuser()
+        except Exception:
+            usuario = os.environ.get("USERNAME", "")
+        carpeta_salida = self.output_folder.get()
+        if self.var_subcarpeta.get():
+            carpeta_salida = carpeta_embarque(carpeta_salida, embarque, cliente_actual)
+        calidad_snapshot = self._snapshot_calidad()
 
-            for producto, widgets in self.product_widgets.items():
-                template_path = widgets['path']
-                if not template_path:
-                    continue  # omitido a propósito por el usuario
-                if not os.path.exists(template_path):
-                    logging.error(f"Plantilla no encontrada para '{producto}': {template_path}")
+        ctx = {
+            "embarque": embarque, "cliente": cliente_actual, "cliente_canonico": canonical_client(cliente_actual),
+            "po": general_info.get("po", ""), "usuario": usuario, "carpeta_salida": carpeta_salida,
+            "export_pdf": self.var_export_pdf.get(), "fecha_gen": datetime.now().strftime("%d/%m/%Y %H:%M"),
+        }
+
+        jobs = []
+        for producto, widgets in self.product_widgets.items():
+            template_path = widgets['path']
+            if not template_path:
+                continue  # omitido a propósito por el usuario
+            if not os.path.exists(template_path):
+                logging.error(f"Plantilla no encontrada para '{producto}': {template_path}")
+                continue
+            df = [p for p in self.all_data['products'] if p['producto'] == producto]
+            if not df:
+                continue
+
+            agg              = self._productos_agg.get(producto, {})
+            final_lotes      = list(agg.keys())
+            final_cantidades = [str(d['cantidad_total']) for d in agg.values()]
+            final_fechas     = [d['fecha_produccion']    for d in agg.values()]
+            suma_cajas = sum(float(p['cantidad'])         for p in df)
+            suma_neto  = sum(float(p['peso_neto_total'])  for p in df)
+            suma_bruto = sum(float(p['peso_bruto_total']) for p in df)
+
+            replacements = {
+                "Product Name":                  producto,
+                "Customer":                      cliente_actual,
+                "Shipment Number":               f"{embarque} / {general_info.get('po','')}",
+                "FCL Number":                    general_info.get("contenedor", ""),
+                "Seal Number":                   general_info.get("sello", ""),
+                "Ryan Recorder Number":          general_info.get("recorder", ""),
+                "Net Weight per unit":           str(df[0]["peso_x_unidad"]),
+                "Net Weight per Container":      f"{suma_neto:.2f}",
+                "Gross Weight per Container":    f"{suma_bruto:.2f}",
+                "Number of units per Container": f"{int(suma_cajas)}",
+                "Manufacture Date":              ", ".join(final_fechas),
+                "Expiration Date":               "",
+            }
+            años_exp = años_vencimiento(cliente_actual, self._micro_formatos.get(producto, ""))
+            if años_exp:
+                replacements["Expiration Date"] = ", ".join(
+                    _calcular_exp(ds, años_exp, "%d/%m/%Y") or "N/A" for ds in final_fechas)
+
+            brix_ph = self.brix_ph_vars.get(producto, {})
+            cam_brix_vals = {}
+            if is_camerican(cliente_actual) and "camerican" in brix_ph:
+                cam_brix_vals = {k: v.get().strip() for k, v in brix_ph["camerican"].items() if v.get().strip()}
+            else:
+                for clave, etiqueta in (("brix", "Average Brix"), ("ph", "Average pH")):
+                    val = brix_ph[clave].get().strip() if clave in brix_ph else ""
+                    if val:
+                        replacements[etiqueta] = val
+
+            fmt_calidad = self.quality_formato[producto].get() if producto in self.quality_formato else ""
+            q_vars = self.quality_vars.get(producto, {})
+            quality_matrix, frutas_cam, quality_values = None, [], {}
+            if fmt_calidad == CAMERICAN_QUALITY_OPTION and "__camerican_matrix__" in q_vars:
+                quality_matrix = {param: {fruta: v.get().strip() for fruta, v in fd.items()}
+                                  for param, fd in q_vars["__camerican_matrix__"].items()}
+                frutas_cam = list(q_vars.get("__frutas__", []))
+            else:
+                quality_values = {k: v.get() for k, v in q_vars.items() if not k.startswith("__extra_")}
+
+            fmt_nombre = self._micro_formatos.get(producto, widgets['micro_formato'])
+            filename = estilizar_nombre_archivo(embarque, general_info.get('po', 'S_PO'), producto)
+            jobs.append({
+                "producto": producto, "template_path": template_path,
+                "replacements": replacements, "cam_brix_vals": cam_brix_vals,
+                "lot_data": {"Lotes": final_lotes, "Cantidades": final_cantidades, "Fechas": final_fechas,
+                             "Cliente": cliente_actual, "MicroFormato": self._micro_formatos.get(producto, "")},
+                "palletized": general_info.get("palletized", ""),
+                "fmt_calidad": fmt_calidad, "quality_matrix": quality_matrix, "frutas_cam": frutas_cam,
+                "quality_values": quality_values,
+                "usar_micro": usar_micro,
+                "micro_per_lote": dict(self._micro_results.get(producto, {})),
+                "fmt_micro": fmt_nombre,
+                "tipo_micro": config["micro_formats"].get(fmt_nombre, {}).get("tipo", "simple"),
+                "filename": filename, "output_path": os.path.join(carpeta_salida, filename),
+                "suma_cajas": suma_cajas, "calidad": calidad_snapshot.get(producto),
+            })
+        return ctx, jobs
+
+    def _preguntar_reintento(self, filename):
+        """Desde el hilo de trabajo: pide a la ventana principal que pregunte y espera la respuesta."""
+        resp = self._gen_respuesta
+        resp["evento"].clear()
+        self._gen_queue.put(("bloqueado", filename))
+        resp["evento"].wait()
+        return resp["valor"]
+
+    def _worker_generacion(self, ctx, jobs):
+        """Hilo de trabajo: NO toca widgets; todo aviso va por self._gen_queue."""
+        q = self._gen_queue
+        generados, registro_filas, errores_pdf, errores = [], [], [], []
+        try:
+            for i, job in enumerate(jobs, start=1):
+                q.put(("progreso", i - 1, len(jobs), f"Generando {job['filename']}..."))
+                try:
+                    doc = construir_documento(job)
+                    while True:
+                        try:
+                            doc.save(job["output_path"])
+                            break
+                        except PermissionError:
+                            if not self._preguntar_reintento(job["filename"]):
+                                raise RuntimeError(f"cancelado: '{job['filename']}' está abierto en Word")
+                except Exception as e:
+                    logging.error(f"Error generando {job['producto']}:\n{traceback.format_exc()}")
+                    errores.append(f"{job['producto'][:40]}: {e}")
                     continue
 
-                df = [p for p in self.all_data['products'] if p['producto'] == producto]
-                if not df: continue
-
-                agg              = self._productos_agg.get(producto, {})
-                final_lotes      = list(agg.keys())
-                final_cantidades = [str(d['cantidad_total']) for d in agg.values()]
-                final_fechas     = [d['fecha_produccion']    for d in agg.values()]
-
-                first_row  = df[0]
-                suma_cajas = sum(float(p['cantidad'])         for p in df)
-                suma_neto  = sum(float(p['peso_neto_total'])  for p in df)
-                suma_bruto = sum(float(p['peso_bruto_total']) for p in df)
-
-                replacements = {
-                    "Product Name":                  producto,
-                    "Customer":                      cliente_actual,
-                    "Shipment Number":               f"{general_info.get('embarque','')} / {general_info.get('po','')}",
-                    "FCL Number":                    general_info.get("contenedor", ""),
-                    "Seal Number":                   general_info.get("sello", ""),
-                    "Ryan Recorder Number":          general_info.get("recorder", ""),
-                    "Net Weight per unit":           str(first_row["peso_x_unidad"]),
-                    "Net Weight per Container":      f"{suma_neto:.2f}",
-                    "Gross Weight per Container":    f"{suma_bruto:.2f}",
-                    "Number of units per Container": f"{int(suma_cajas)}",
-                    "Manufacture Date":              ", ".join(final_fechas),
-                    "Expiration Date":               "",
-                }
-
-                años_exp = años_vencimiento(cliente_actual, self._micro_formatos.get(producto, ""))
-                if años_exp:
-                    exp = [_calcular_exp(ds, años_exp, "%d/%m/%Y") or "N/A" for ds in final_fechas]
-                    replacements["Expiration Date"] = ", ".join(exp)
-
-                # Agregar Brix y pH
-                brix_ph     = self.brix_ph_vars.get(producto, {})
-                _es_cam_gen = is_camerican(cliente_actual)
-
-                if _es_cam_gen and "camerican" in brix_ph:
-                    # Camerican: múltiples Brix/pH → llenar por label
-                    cam_brix_vals = {k: v.get().strip()
-                                     for k, v in brix_ph["camerican"].items()
-                                     if v.get().strip()}
-                else:
-                    brix_val = brix_ph.get("brix", tk.StringVar()).get().strip()
-                    ph_val   = brix_ph.get("ph",   tk.StringVar()).get().strip()
-                    if brix_val:
-                        replacements["Average Brix"] = brix_val
-                    if ph_val:
-                        replacements["Average pH"] = ph_val
-                    cam_brix_vals = {}
-
-                doc = Document(template_path)
-                fill_all_tables(doc, replacements)
-
-                # Camerican: llenar Brix/pH por label específico
-                if cam_brix_vals:
-                    fill_camerican_brix_ph(doc, cam_brix_vals)
-
-                fill_lot_table(doc, {
-                    "Lotes":       final_lotes,
-                    "Cantidades":  final_cantidades,
-                    "Fechas":      final_fechas,
-                    "Cliente":     cliente_actual,
-                    "MicroFormato": self._micro_formatos.get(producto, ""),
-                })
-                fill_palletized(doc, general_info.get("palletized", ""))
-                replace_pesticide_text(doc, producto)
-
-                # Calidad — defectos
-                fmt_calidad  = self.quality_formato.get(producto, tk.StringVar()).get()
-                q_vars       = self.quality_vars.get(producto, {})
-
-                if fmt_calidad == CAMERICAN_QUALITY_OPTION and "__camerican_matrix__" in q_vars:
-                    # Camerican: llenar tabla de defectos con matrix
-                    raw_matrix = q_vars["__camerican_matrix__"]
-                    frutas_cam = q_vars.get("__frutas__", [])
-                    quality_matrix = {param: {fruta: v.get().strip()
-                                              for fruta, v in f_dict.items()}
-                                      for param, f_dict in raw_matrix.items()}
-                    fill_camerican_defects(doc, frutas_cam, quality_matrix)
-                else:
-                    quality_values = {k: v.get() for k, v in q_vars.items()
-                                      if not k.startswith("__extra_")}
-                    if fmt_calidad and quality_values:
-                        fill_defects_table(doc, fmt_calidad, quality_values)
-
-                # MICROBIOLOGÍA
-                if usar_micro:
-                    micro_per_lote = self._micro_results.get(producto, {})
-                    fmt_nombre     = self._micro_formatos.get(producto, widgets['micro_formato'])
-                    fmt            = config["micro_formats"].get(fmt_nombre, {})
-                    tipo_micro     = fmt.get("tipo", "simple")
-                    micro_first    = micro_per_lote.get(final_lotes[0], {}) if final_lotes else {}
-
-                    if tipo_micro == "camerican":
-                        duplicate_camerican_tables(doc, final_lotes, micro_per_lote)
-                    elif tipo_micro == "n_series":
-                        duplicate_n_series_tables(doc, final_lotes, micro_per_lote)
-                        # Tablita HepA/Norovirus — siempre en primera página, nunca duplicar
-                        micro_tables = find_micro_tables(doc)
-                        for _, table, tipo_tabla in micro_tables:
-                            if tipo_tabla == MICRO_TYPE_SMALL:
-                                fill_micro_small(table, final_lotes, micro_per_lote)
-                    else:
-                        micro_tables = find_micro_tables(doc)
-                        for _, table, tipo_tabla in micro_tables:
-                            if tipo_tabla == MICRO_TYPE_SIMPLE:
-                                fill_micro_simple(doc, table, final_lotes, micro_per_lote)
-                            elif tipo_tabla == MICRO_TYPE_SMALL:
-                                # SOLO llenar, NUNCA duplicar — columnas por lote
-                                fill_micro_small(table, final_lotes, micro_per_lote)
-
-                    # Guardar en historial
-                    for lote in final_lotes:
-                        lote_data = micro_per_lote.get(lote, {})
-                        if any(lote_data.values()):
-                            save_micro_history_record(canonical_client(cliente_actual), producto, lote, lote_data, fmt_nombre)
-
-                filename    = estilizar_nombre_archivo(embarque, general_info.get('po', 'S_PO'), producto)
-                output_path = os.path.join(carpeta_salida, filename)
-                guardado = False
-                while not guardado:
+                generados.append(job["output_path"])
+                if ctx["export_pdf"]:
+                    q.put(("progreso", i - 1, len(jobs), f"Convirtiendo a PDF: {job['filename']}..."))
                     try:
-                        doc.save(output_path)
-                        guardado = True
-                    except PermissionError:
-                        resp = messagebox.askretrycancel(
-                            "Archivo bloqueado",
-                            f"El archivo '{filename}' está abierto en Word.\n\nPor favor, ciérralo y haz clic en 'Reintentar'."
-                        )
-                        if not resp:
-                            raise Exception(f"Generación cancelada por el usuario (archivo {filename} abierto).")
-                generated_files += 1
-                generated_files_paths.append(output_path)
-                if self.var_export_pdf.get():
-                    self.status_label['text'] = f"Convirtiendo a PDF: {filename}..."
-                    self.root.update_idletasks()
-                    try:
-                        docx_to_pdf(output_path)
+                        docx_to_pdf(job["output_path"])
                     except Exception as e:
-                        logging.error(f"PDF {filename}: {e}")
-                        errores_pdf.append(f"{filename}: {e}")
-                if producto in calidad_snapshot:
-                    save_quality_record(canonical_client(cliente_actual), producto, final_lotes, calidad_snapshot[producto])
-                # Actualizar barra de progreso
-                pct = int(generated_files / max(len(self._productos_con_plantilla()), 1) * 100)
-                self.progress_bar['value'] = pct
-                self.root.update()  # <-- EL TRUCO MAGICO ANTI-CONGELAMIENTO
+                        logging.error(f"PDF {job['filename']}: {e}")
+                        errores_pdf.append(f"{job['filename']}: {e}")
+
+                # Historiales
+                if job["usar_micro"]:
+                    for lote in job["lot_data"]["Lotes"]:
+                        datos = job["micro_per_lote"].get(lote, {})
+                        if any(datos.values()):
+                            save_micro_history_record(ctx["cliente_canonico"], job["producto"], lote, datos, job["fmt_micro"])
+                if job["calidad"]:
+                    save_quality_record(ctx["cliente_canonico"], job["producto"], job["lot_data"]["Lotes"], job["calidad"])
 
                 registro_filas.append([
-                    fecha_gen, embarque, cliente_actual,
-                    general_info.get('po', ''), producto,
-                    ", ".join(final_lotes), int(suma_cajas), filename, output_path,
-                    usuario, os.path.basename(template_path), APP_VERSION,
+                    ctx["fecha_gen"], ctx["embarque"], ctx["cliente"], ctx["po"], job["producto"],
+                    ", ".join(job["lot_data"]["Lotes"]), int(job["suma_cajas"]), job["filename"],
+                    job["output_path"], ctx["usuario"], os.path.basename(job["template_path"]), APP_VERSION,
                 ])
+                q.put(("progreso", i, len(jobs), f"Listo: {job['filename']}"))
 
-            if generated_files > 0:
+            if registro_filas:
                 registrar_coa(registro_filas)
-                self.progress_bar['value'] = 100
-                self.root.update_idletasks()
-                self.root.after(1200, lambda: self.progress_bar.pack_forget())
-                self.status_label['text'] = f"¡Proceso completado! Se generaron {generated_files} COA(s)."
-                self.open_folder_button.pack(side=tk.RIGHT, padx=5)
-                self._last_output_dir = carpeta_salida
-                if errores_pdf:
-                    messagebox.showwarning("Exportación a PDF",
-                        "Los .docx se generaron, pero no se pudo crear el PDF de:\n\n" + "\n".join(errores_pdf[:5]))
-                self.last_generated_files = list(generated_files_paths)
-                self.last_generated_file  = generated_files_paths[-1]
-                self.open_file_button.pack(side=tk.RIGHT, padx=5)
-                messagebox.showinfo("Proceso Completado",
-                    f"Se generaron {generated_files} COA(s) para el embarque {embarque}.\n"
-                    f"Registro actualizado en '{COA_REGISTRY}'.")
-            else:
-                self.status_label['text'] = "Proceso finalizado. No se generó ningún archivo."
-
+            q.put(("fin", {"generados": generados, "errores": errores, "errores_pdf": errores_pdf,
+                           "carpeta": ctx["carpeta_salida"], "embarque": ctx["embarque"]}))
         except Exception as e:
-            error_msg = traceback.format_exc()
-            logging.error("Excepción no controlada:\n" + error_msg)
-            self.progress_bar.pack_forget()
-            self.status_label['text'] = "Error durante la generación. Revisa error_log.txt"
-            messagebox.showerror("Error Crítico",
-                f"Ocurrió un error inesperado:\n\n{e}\n\nSe guardó el detalle en 'error_log.txt'.")
+            logging.error("Excepción no controlada:\n" + traceback.format_exc())
+            q.put(("error", str(e)))
+
+    def _poll_generacion(self):
+        """Hilo principal: procesa los avisos del hilo de trabajo."""
+        try:
+            while True:
+                tipo, *datos = self._gen_queue.get_nowait()
+                if tipo == "progreso":
+                    hechos, total, texto = datos
+                    self.progress_bar['value'] = int(hechos / max(total, 1) * 100)
+                    self.status_label['text'] = f"  [{hechos}/{total}] {texto}"
+                elif tipo == "bloqueado":
+                    self._gen_respuesta["valor"] = messagebox.askretrycancel(
+                        "Archivo bloqueado",
+                        f"El archivo '{datos[0]}' está abierto en Word.\n\nCiérralo y haz clic en 'Reintentar'.")
+                    self._gen_respuesta["evento"].set()
+                elif tipo == "fin":
+                    self._fin_generacion(datos[0])
+                    return
+                elif tipo == "error":
+                    self._generando = False
+                    self.generate_button['state'] = tk.NORMAL
+                    self.status_label['text'] = "Error durante la generación. Revisa el log de errores."
+                    messagebox.showerror("Error Crítico", f"Ocurrió un error inesperado:\n\n{datos[0]}\n\n"
+                                         "Se guardó el detalle en el log de errores (Configuración).")
+                    return
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll_generacion)
+
+    def _fin_generacion(self, res):
+        self._generando = False
+        self.generate_button['state'] = tk.NORMAL
+        generados = res["generados"]
+        if res["errores"]:
+            messagebox.showwarning("Productos con error",
+                "No se generaron:\n\n" + "\n".join(res["errores"][:8]) + "\n\nEl detalle está en el log de errores.")
+        if not generados:
+            self.progress_bar['value'] = 0
+            self.status_label['text'] = "Proceso finalizado. No se generó ningún archivo."
+            return
+        self.progress_bar['value'] = 100
+        self.status_label['text'] = f"¡Proceso completado! Se generaron {len(generados)} COA(s)."
+        self._last_output_dir = res["carpeta"]
+        self.last_generated_files = list(generados)
+        self.last_generated_file  = generados[-1]
+        self.open_folder_button.pack(side=tk.RIGHT, padx=5)
+        self.open_file_button.pack(side=tk.RIGHT, padx=5)
+        if res["errores_pdf"]:
+            messagebox.showwarning("Exportación a PDF",
+                "Los .docx se generaron, pero no se pudo crear el PDF de:\n\n" + "\n".join(res["errores_pdf"][:5]))
+        messagebox.showinfo("Proceso Completado",
+            f"Se generaron {len(generados)} COA(s) para el embarque {res['embarque']}.\n"
+            f"Registro actualizado en '{COA_REGISTRY}'.")
 
 # ============================================================
 # PUNTO DE ENTRADA
@@ -2505,7 +2543,13 @@ if __name__ == "__main__":
     
     aplicar_menu_click_derecho(root)
     
-    root.protocol("WM_DELETE_WINDOW", lambda: (app.save_session(), root.destroy()))
+    def _cerrar():
+        if getattr(app, "_generando", False) and not messagebox.askyesno(
+                "Generación en curso", "Todavía se están generando COAs.\n\n¿Cerrar de todas formas?"):
+            return
+        app.save_session()
+        root.destroy()
+    root.protocol("WM_DELETE_WINDOW", _cerrar)
     session = app.load_session()
     if session:
         root.after(400, lambda: app.restore_session(session))
