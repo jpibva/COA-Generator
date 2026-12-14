@@ -1,0 +1,919 @@
+"""Ventanas secundarias: microbiología, editores de formatos y selector de productos."""
+
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+from coa_config import config
+from coa_detect import _detect_micro_format, _normalizar_producto
+from coa_storage import load_micro_history, save_config
+
+
+def register_arrow_nav(widget_list):
+    """
+    Registra navegación fluida entre cajas de texto.
+    - Flecha Abajo / Enter / Tab: Avanza a la siguiente celda de texto.
+    - Flecha Arriba / Shift+Tab: Retrocede a la celda de texto anterior.
+    - Flecha Izquierda/Derecha: Salta de celda al llegar al borde del texto.
+    """
+    def _go(idx, delta):
+        if not widget_list: return
+        target = (idx + delta) % len(widget_list)
+        w = widget_list[target]
+        w.focus_set()
+        try:
+            w.select_range(0, tk.END) # Auto-seleccionar texto al enfocar
+            w.icursor(tk.END if delta > 0 else tk.END)
+        except Exception:
+            pass
+
+    for i, w in enumerate(widget_list):
+        def _make(idx):
+            def _key(e):
+                keysym = e.keysym
+                
+                # Manejo de Tab y Shift+Tab
+                if keysym in ("Tab", "ISO_Left_Tab"):
+                    is_shift = bool(e.state & 0x0001) or keysym == "ISO_Left_Tab"
+                    _go(idx, -1 if is_shift else 1)
+                    return "break" # Detener el comportamiento torpe por defecto de Tkinter
+                
+                # Manejo de Flecha Arriba
+                if keysym == "Up":
+                    _go(idx, -1)
+                    return "break"
+                    
+                # Manejo de Flecha Abajo o Enter
+                if keysym in ("Down", "Return"):
+                    _go(idx, 1)
+                    return "break"
+                    
+                # Navegación con bordes para Izquierda / Derecha
+                if keysym == "Left":
+                    try:
+                        if widget_list[idx].index(tk.INSERT) == 0:
+                            _go(idx, -1)
+                            return "break"
+                    except Exception:
+                        pass
+                if keysym == "Right":
+                    try:
+                        w2 = widget_list[idx]
+                        if w2.index(tk.INSERT) >= len(w2.get()):
+                            _go(idx, 1)
+                            return "break"
+                    except Exception:
+                        pass
+            return _key
+        w.bind("<Key>", _make(i))
+
+
+# ============================================================
+# VENTANA DE MICROBIOLOGÍA
+# ============================================================
+
+class MicrobiologyInputDialog(tk.Toplevel):
+    def __init__(self, parent, productos_lotes, productos_formatos, cliente, micro_history, existing_results=None):
+        super().__init__(parent)
+        self.title("Resultados Microbiológicos")
+        self.geometry("980x680")  # Cambiado a 980px para dar margen a n1...n5
+        self.resizable(True, True)
+        self.transient(parent)
+        self.grab_set()
+        
+        # Centra la ventana flotante en la pantalla respecto al programa principal
+        self.update_idletasks()
+        x = parent.winfo_x() + (parent.winfo_width() - 980) // 2
+        y = parent.winfo_y() + (parent.winfo_height() - 680) // 2
+        self.geometry(f"980x680+{max(0, x)}+{max(0, y)}")
+
+        self.cliente            = cliente
+        self.productos_lotes    = productos_lotes
+        self.productos_formatos = productos_formatos
+        self.micro_history      = micro_history
+        self.existing_results   = existing_results or {}
+        self.confirmed          = False
+        self.vars               = {}
+        self.formato_vars       = {}
+        self.lote_nb_frames     = {}
+        self._clipboard         = {}  # {clave: valor} copiado de un lote
+
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+
+    def _build_ui(self):
+        # Botones fijos abajo
+        btn = ttk.Frame(self)
+        btn.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=8)
+        ttk.Button(btn, text="✔  Confirmar y Generar", command=self._on_confirm).pack(side=tk.RIGHT, padx=5)
+        ttk.Button(btn, text="✘  Cancelar",            command=self._on_cancel).pack(side=tk.RIGHT)
+
+        top = ttk.Frame(self)
+        top.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10,0))
+
+        ttk.Label(top,
+            text="Rojo = obligatorio  ·  Gris = precargado editable  ·  Vacío = sin resultado aún",
+            foreground="#2A4A6B", font=("Segoe UI", 8, "italic")
+        ).pack(anchor=tk.W, pady=(0, 6))
+
+        nb = ttk.Notebook(top)
+        nb.pack(fill=tk.BOTH, expand=True)
+        for producto, lotes in self.productos_lotes.items():
+            tab = ttk.Frame(nb)
+            nb.add(tab, text=producto[:30])
+            self._build_product_tab(tab, producto, lotes)
+
+        # Rueda del mouse — apunta al canvas bajo el cursor
+        def _route_mousewheel(e):
+            w = e.widget
+            while w:
+                if isinstance(w, tk.Canvas):
+                    w.yview_scroll(int(-1*(e.delta/120)), "units")
+                    return
+                try:
+                    w = w.master
+                except Exception:
+                    break
+        self.bind_all("<MouseWheel>", _route_mousewheel)
+        self.after(150, self._apply_arrow_nav)
+
+    def _build_product_tab(self, parent, producto, lotes):
+        auto_micro = _detect_micro_format(self.cliente, producto)
+        formato_actual = self.productos_formatos.get(producto, auto_micro)
+        formato_var    = tk.StringVar(value=formato_actual)
+        self.formato_vars[producto] = formato_var
+
+        sel = ttk.LabelFrame(parent, text="Formato microbiológico", padding=5)
+        sel.pack(fill=tk.X, padx=5, pady=5)
+        combo = ttk.Combobox(sel, textvariable=formato_var,
+                             values=list(config["micro_formats"].keys()),
+                             state="readonly", width=30)
+        combo.pack(side=tk.LEFT, padx=5)
+        ttk.Button(sel, text="Aplicar",
+                   command=lambda p=producto, l=lotes: self._rebuild_lote_tabs(p, l)
+                   ).pack(side=tk.LEFT, padx=5)
+
+
+        lote_container = ttk.Frame(parent)
+        lote_container.pack(fill=tk.BOTH, expand=True)
+        self.lote_nb_frames[producto] = lote_container
+        self._rebuild_lote_tabs(producto, lotes)
+
+    def _rebuild_lote_tabs(self, producto, lotes):
+        container = self.lote_nb_frames[producto]
+        for w in container.winfo_children():
+            w.destroy()
+
+        fmt_nombre = self.formato_vars[producto].get()
+        fmt        = config["micro_formats"].get(fmt_nombre, {})
+        params     = fmt.get("parametros", [])
+        tipo       = fmt.get("tipo", "simple")
+
+        nb_lotes = ttk.Notebook(container)
+        nb_lotes.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        self.vars[producto] = {}
+        for lote in lotes:
+            tab = ttk.Frame(nb_lotes)
+            nb_lotes.add(tab, text=f"Lote {lote}")
+            self._build_lot_tab(tab, producto, lote, params, tipo)
+
+    def _copy_lote(self, producto, lote):
+        """Copia los valores del lote actual al clipboard."""
+        self._clipboard = {k: v.get() for k, v in self.vars.get(producto, {}).get(lote, {}).items()}
+        self._clipboard_source = f"Lote {lote}"
+
+    def _paste_lote(self, producto, lote):
+        """Pega los valores del clipboard en el lote actual."""
+        if not self._clipboard:
+            messagebox.showinfo("Pegar", "No hay valores copiados aún.")
+            return
+        lote_vars = self.vars.get(producto, {}).get(lote, {})
+        for k, v in self._clipboard.items():
+            if k in lote_vars:
+                lote_vars[k].set(v)
+# -------------------------------------------------------------
+    def _buscar_en_historial(self, producto, lote):
+        """Abre un explorador de la base de datos con buscador inteligente y columnas ordenables."""
+        self.micro_history = load_micro_history()
+
+        top = tk.Toplevel(self)
+        top.title(f"Base de Datos - Asignar a Lote {lote}")
+        top.geometry("850x420") 
+        top.transient(self)
+        top.grab_set()
+
+        ttk.Label(top, text=f"Selecciona un resultado para cargar en el Lote {lote}:", font=("Segoe UI", 9, "bold")).pack(pady=10, padx=10, anchor="w")
+
+        search_frame = ttk.Frame(top)
+        search_frame.pack(fill=tk.X, padx=10, pady=(0, 10))
+        ttk.Label(search_frame, text="🔍 Buscar:", foreground="#154360", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 5))
+        
+        search_var = tk.StringVar()
+        search_entry = ttk.Entry(search_frame, textvariable=search_var, width=40)
+        search_entry.pack(side=tk.LEFT)
+        
+        ttk.Button(search_frame, text="✖ Limpiar todo", command=lambda: search_var.set(""), style="Small.TButton").pack(side=tk.LEFT, padx=5)
+        ttk.Label(search_frame, text="(Usa múltiples palabras, ej: 'strawberries 53221')", font=("Segoe UI", 8, "italic"), foreground="#85C1E9").pack(side=tk.LEFT, padx=5)
+
+        tree_frame = ttk.Frame(top)
+        tree_frame.pack(fill=tk.BOTH, expand=True, padx=10)
+
+        cols = ("Lote", "Producto", "Cliente", "Fecha")
+        tree = ttk.Treeview(tree_frame, columns=cols, show="headings", height=10)
+
+        # --- NUEVO: FUNCIÓN PARA ORDENAR AL HACER CLIC ---
+        def _sort_treeview(col, descending):
+            data = [(tree.set(child, col), child) for child in tree.get_children('')]
+            # Intenta ordenar como número (útil para Lotes), si falla usa orden alfabético
+            try:
+                data.sort(key=lambda t: float(t[0].replace(',', '.')), reverse=descending)
+            except ValueError:
+                data.sort(key=lambda t: t[0].lower(), reverse=descending)
+            for index, (val, child) in enumerate(data):
+                tree.move(child, '', index)
+            # Cambia la dirección para el próximo clic
+            tree.heading(col, command=lambda: _sort_treeview(col, not descending))
+
+        tree.heading("Lote", text="Nro. Lote ↕", command=lambda: _sort_treeview("Lote", False))
+        tree.heading("Producto", text="Producto ↕", command=lambda: _sort_treeview("Producto", False))
+        tree.heading("Cliente", text="Cliente ↕", command=lambda: _sort_treeview("Cliente", False))
+        tree.heading("Fecha", text="Fecha de Ingreso ↕", command=lambda: _sort_treeview("Fecha", False))
+        
+        tree.column("Lote", width=120, anchor="center")
+        tree.column("Producto", width=250, anchor="w")
+        tree.column("Cliente", width=200, anchor="w")
+        tree.column("Fecha", width=120, anchor="center")
+        
+        scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        registros_lista = []
+        for key, record in self.micro_history.items():
+            if isinstance(key, tuple) and len(key) == 3:
+                rec_cli, rec_prod, rec_lote = key
+                fecha = record.get("Fecha", "Sin fecha")
+                nombre_prod_bd = record.get("Producto", rec_prod)
+                registros_lista.append((rec_lote, nombre_prod_bd, rec_cli, fecha, record))
+                
+        registros_lista.reverse()
+
+        # --- NUEVO: BÚSQUEDA INTELIGENTE ---
+        def _actualizar_lista(*args):
+            tree.delete(*tree.get_children())
+            query_terms = search_var.get().lower().strip().split() # Divide las palabras
+            
+            for i, (r_lote, r_prod, r_cli, r_fecha, r_data) in enumerate(registros_lista):
+                # Combina toda la información en un solo bloque de texto
+                texto_combinado = f"{r_lote} {r_prod} {r_cli}".lower()
+                
+                # Verifica que TODAS las palabras escritas coincidan (sin importar el orden)
+                if all(term in texto_combinado for term in query_terms):
+                    tree.insert("", tk.END, iid=str(i), values=(r_lote, r_prod, r_cli, r_fecha))
+            
+            children = tree.get_children()
+            if children:
+                tree.selection_set(children[0])
+
+        search_var.trace_add("write", _actualizar_lista)
+
+        def _cargar():
+            sel = tree.selection()
+            if not sel: return
+            idx = int(sel[0]) 
+            encontrado = registros_lista[idx][4] 
+            
+            lote_vars = self.vars.get(producto, {}).get(lote, {})
+            campos_llenados = 0
+            for param, var in lote_vars.items():
+                if param in encontrado and encontrado[param]:
+                    var.set(encontrado[param])
+                    campos_llenados += 1
+                    
+            from tkinter import messagebox
+            messagebox.showinfo("Éxito", f"Se cargaron {campos_llenados} campos desde el registro seleccionado.", parent=top)
+            top.lift()
+            top.focus_force()
+            
+        tree.bind("<Double-1>", lambda e: _cargar())
+        btn_frame = ttk.Frame(top)
+        btn_frame.pack(fill=tk.X, pady=10, padx=10)
+        ttk.Button(btn_frame, text="✅ Cargar Seleccionado", command=_cargar, style="Accent.TButton").pack(side=tk.RIGHT)
+        ttk.Button(btn_frame, text="Cerrar", command=top.destroy).pack(side=tk.RIGHT, padx=5)
+        
+        search_var.set("")
+        _actualizar_lista()
+        search_entry.focus_set()     
+
+    def _build_lot_tab(self, parent, producto, lote, params, tipo):
+        hist_key = (self.cliente.lower().strip(), _normalizar_producto(producto), lote)
+        hist     = dict(self.micro_history.get(hist_key, {}))
+        # Lo ya digitado en esta sesión manda sobre el historial
+        hist.update(self.existing_results.get(producto, {}).get(lote, {}))
+
+        # Barra superior con historial y botones copiar/pegar
+        top_bar = ttk.Frame(parent)
+        top_bar.pack(fill=tk.X, padx=10, pady=(5,0))
+
+        if hist:
+            ttk.Label(top_bar,
+                text=f"✔ Precargado desde historial (último uso: {hist.get('Fecha', '?')})",
+                foreground="green", font=('Helvetica', 9)
+            ).pack(side=tk.LEFT)
+
+        ttk.Button(top_bar, text="📋 Copiar resultados",
+                   command=lambda p=producto, l=lote: self._copy_lote(p, l)
+                   ).pack(side=tk.RIGHT, padx=(4,0))
+        ttk.Button(top_bar, text="📌 Pegar resultados",
+                   command=lambda p=producto, l=lote: self._paste_lote(p, l)
+                   ).pack(side=tk.RIGHT, padx=(4,0))
+# NUEVO BOTÓN: Auto-Rellenar desde el historial
+        ttk.Button(top_bar, text="🔍 Buscar en BD",
+                   command=lambda p=producto, l=lote: self._buscar_en_historial(p, l)
+                   ).pack(side=tk.RIGHT, padx=(4,0))
+        
+        container = ttk.Frame(parent)
+        container.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+
+        sb = ttk.Scrollbar(container, orient="vertical")
+        canvas = tk.Canvas(container, highlightthickness=0, bd=0, yscrollcommand=sb.set)
+        sb.config(command=canvas.yview)
+        
+        sf = ttk.Frame(canvas)
+        win = canvas.create_window((0, 0), window=sf, anchor="nw")
+
+        def _ajustar_scroll(e=None):
+            sf.update_idletasks()
+            # Toma solo el bbox de los widgets reales dentro de sf
+            bbox = canvas.bbox("all")
+            if bbox:
+                # Limita el desplazamiento estricto desde y=0 hasta el alto real de las filas
+                canvas.configure(scrollregion=(0, 0, bbox[2], bbox[3]))
+            canvas.itemconfig(win, width=canvas.winfo_width())
+
+        sf.bind("<Configure>", _ajustar_scroll)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(win, width=e.width))
+
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        # Forzar que el canvas arranque pegado arriba (y=0) sin espacios fantasma
+        canvas.yview_moveto(0)
+        self.after(50, lambda: (canvas.yview_moveto(0), _ajustar_scroll()))
+
+        self.vars[producto][lote] = {}
+        row_idx = 0
+
+        for param in params:
+            nombre   = param["nombre"]
+            clave    = param["clave"]
+            defecto  = param.get("defecto", "")
+            ingresar = param.get("ingresar", False)
+            n_series = param.get("n_series", False)
+
+            if tipo == "n_series" and n_series:
+                ttk.Label(sf, text=nombre, font=('Helvetica', 9, 'bold'),
+                          anchor=tk.W).grid(row=row_idx, column=0, columnspan=10,
+                                            padx=5, pady=(8, 2), sticky=tk.W)
+                row_idx += 1
+                for n in range(1, 6):
+                    val_key  = f"{clave}_n{n}"
+                    hist_val = hist.get(val_key, defecto)
+                    ttk.Label(sf, text=f"n{n}:", width=4, anchor=tk.E).grid(
+                        row=row_idx, column=(n-1)*2, padx=(4,1), pady=1, sticky=tk.E)
+                    var = tk.StringVar(value=str(hist_val) if hist_val else "")
+                    entry = ttk.Entry(sf, textvariable=var, width=10)
+                    entry.grid(row=row_idx, column=(n-1)*2+1, padx=(0,3), pady=1)
+                    self.vars[producto][lote][val_key] = var
+                row_idx += 1
+            else:
+                hist_val = hist.get(clave, defecto)
+                ttk.Label(sf, text=nombre, width=26, anchor=tk.W).grid(
+                    row=row_idx, column=0, padx=5, pady=3, sticky=tk.W)
+                var = tk.StringVar(value=str(hist_val) if hist_val else "")
+                entry = ttk.Entry(sf, textvariable=var, width=22)
+                entry.grid(row=row_idx, column=1, padx=5, pady=3)
+                self.vars[producto][lote][clave] = var
+                row_idx += 1
+
+    def _apply_arrow_nav(self):
+        """Recolecta únicamente los campos Entry visibles para una navegación sin interrupciones."""
+        entries = []
+        def _collect(w):
+            if isinstance(w, (ttk.Entry, tk.Entry)) and not isinstance(w, ttk.Combobox):
+                try:
+                    if w.winfo_viewable():
+                        entries.append(w)
+                except Exception:
+                    pass
+            for child in w.winfo_children():
+                _collect(child)
+        _collect(self)
+        if entries:
+            register_arrow_nav(entries)
+
+    def _on_confirm(self):
+        self.confirmed = True
+        self.destroy()
+
+    def _on_cancel(self):
+        self.confirmed = False
+        self.destroy()
+
+    def get_results(self):
+        results = {}
+        for producto, lotes_dict in self.vars.items():
+            results[producto] = {}
+            for lote, campos_dict in lotes_dict.items():
+                results[producto][lote] = {k: v.get() for k, v in campos_dict.items()}
+        return results
+
+    def get_formatos(self):
+        return {p: v.get() for p, v in self.formato_vars.items()}
+
+
+# ============================================================
+# EDITOR DE FORMATOS MICROBIOLÓGICOS
+# ============================================================
+
+class MicroFormatEditor(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Editor de Formatos Microbiológicos")
+        self.geometry("960x600")
+        self.resizable(True, True)
+        self.transient(parent)
+        self.grab_set()
+        self._build_ui()
+
+    def _build_ui(self):
+        main = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
+        main.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        left = ttk.Frame(main, width=200)
+        main.add(left, weight=1)
+        ttk.Label(left, text="Formatos:", font=('Helvetica', 10, 'bold')).pack(anchor=tk.W)
+        lb_frame = ttk.Frame(left)
+        lb_frame.pack(fill=tk.BOTH, expand=True)
+        self.listbox = tk.Listbox(lb_frame, width=22, height=18, selectmode=tk.SINGLE)
+        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        lb_scroll = ttk.Scrollbar(lb_frame, orient="vertical", command=self.listbox.yview)
+        lb_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.listbox.config(yscrollcommand=lb_scroll.set)
+        self.listbox.bind("<<ListboxSelect>>", self._on_select)
+        bf = ttk.Frame(left)
+        bf.pack(fill=tk.X, pady=5)
+        ttk.Button(bf, text="+ Nuevo",  command=self._new,   width=7).pack(side=tk.LEFT, padx=1)
+        ttk.Button(bf, text="Borrar",   command=self._delete,width=7).pack(side=tk.LEFT, padx=1)
+        ttk.Button(bf, text="Subir",    command=self._move_up,  width=6).pack(side=tk.LEFT, padx=1)
+        ttk.Button(bf, text="Bajar",    command=self._move_down,width=6).pack(side=tk.LEFT, padx=1)
+        ttk.Button(bf, text="A-Z", command=self._sort_az, width=5).pack(side=tk.LEFT, padx=1)
+
+        right = ttk.Frame(main)
+        main.add(right, weight=4)
+
+        top = ttk.Frame(right)
+        top.pack(fill=tk.X, pady=5)
+        ttk.Label(top, text="Nombre:").grid(row=0, column=0, sticky=tk.W, padx=5)
+        self.nombre_var = tk.StringVar()
+        ttk.Entry(top, textvariable=self.nombre_var, width=22).grid(row=0, column=1, padx=5)
+        ttk.Label(top, text="Tipo:").grid(row=0, column=2, sticky=tk.W, padx=5)
+        self.tipo_var = tk.StringVar(value="simple")
+        ttk.Combobox(top, textvariable=self.tipo_var,
+                     values=["simple", "camerican", "n_series"],
+                     state="readonly", width=12).grid(row=0, column=3, padx=5)
+        ttk.Label(top, text="Descripción:").grid(row=1, column=0, sticky=tk.W, padx=5, pady=5)
+        self.desc_var = tk.StringVar()
+        ttk.Entry(top, textvariable=self.desc_var, width=55).grid(row=1, column=1, columnspan=3, padx=5)
+
+        # Encabezados columnas
+        hdr = ttk.Frame(right)
+        hdr.pack(fill=tk.X, padx=5)
+        for i, (h, w) in enumerate([("Nombre parámetro",16),("Clave",10),
+                                      ("Defecto",10),("Ingresar?",8),
+                                      ("N-series?",8),("Sinónimos (separados por coma)",28)]):
+            ttk.Label(hdr, text=h, font=('Helvetica', 8, 'bold'), width=w).grid(row=0, column=i, padx=2)
+
+        # Canvas scroll para parámetros
+        cf = ttk.Frame(right)
+        cf.pack(fill=tk.BOTH, expand=True, padx=5)
+        self.pcanvas = tk.Canvas(cf, highlightthickness=0)
+        sb = ttk.Scrollbar(cf, orient="vertical", command=self.pcanvas.yview)
+        self.psf = ttk.Frame(self.pcanvas)
+        self.psf.bind("<Configure>", lambda e: self.pcanvas.configure(scrollregion=self.pcanvas.bbox("all")))
+        self.pcanvas.create_window((0, 0), window=self.psf, anchor="nw")
+        self.pcanvas.configure(yscrollcommand=sb.set)
+        self.pcanvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.param_rows = []
+
+        pb = ttk.Frame(right)
+        pb.pack(fill=tk.X, padx=5, pady=3)
+        ttk.Button(pb, text="+ Agregar parámetro", command=self._add_row).pack(side=tk.LEFT)
+
+        sf2 = ttk.Frame(right)
+        sf2.pack(fill=tk.X, padx=5, pady=8)
+        ttk.Button(sf2, text="💾 Guardar formato", command=self._save).pack(side=tk.RIGHT)
+        self.slbl = ttk.Label(sf2, text="", foreground="green")
+        self.slbl.pack(side=tk.LEFT)
+
+        self._refresh_list()
+
+    def _refresh_list(self):
+        self.listbox.delete(0, tk.END)
+        for n in config["micro_formats"]:
+            self.listbox.insert(tk.END, n)
+
+    def _on_select(self, event):
+        sel = self.listbox.curselection()
+        if not sel: return
+        name = self.listbox.get(sel[0])
+        fmt  = config["micro_formats"].get(name, {})
+        self.nombre_var.set(name)
+        self.tipo_var.set(fmt.get("tipo", "simple"))
+        self.desc_var.set(fmt.get("descripcion", ""))
+        for w in self.psf.winfo_children(): w.destroy()
+        self.param_rows = []
+        for p in fmt.get("parametros", []):
+            self._add_row(p)
+
+    def _add_row(self, param=None):
+        i  = len(self.param_rows)
+        rv = {
+            "nombre":   tk.StringVar(value=param.get("nombre",  "") if param else ""),
+            "clave":    tk.StringVar(value=param.get("clave",   "") if param else ""),
+            "defecto":  tk.StringVar(value=param.get("defecto", "") if param else ""),
+            "ingresar": tk.BooleanVar(value=param.get("ingresar", False) if param else False),
+            "n_series": tk.BooleanVar(value=param.get("n_series", False) if param else False),
+            "sinonimos":tk.StringVar(value=param.get("sinonimos","") if param else ""),
+        }
+        ttk.Entry(self.psf, textvariable=rv["nombre"],   width=17).grid(row=i, column=0, padx=2, pady=2)
+        ttk.Entry(self.psf, textvariable=rv["clave"],    width=10).grid(row=i, column=1, padx=2, pady=2)
+        ttk.Entry(self.psf, textvariable=rv["defecto"],  width=10).grid(row=i, column=2, padx=2, pady=2)
+        ttk.Checkbutton(self.psf, variable=rv["ingresar"]).grid(row=i, column=3, padx=2, pady=2)
+        ttk.Checkbutton(self.psf, variable=rv["n_series"]).grid(row=i, column=4, padx=2, pady=2)
+        ttk.Entry(self.psf, textvariable=rv["sinonimos"], width=28).grid(row=i, column=5, padx=2, pady=2)
+        ttk.Button(self.psf, text="✕", width=2,
+                   command=lambda r=rv: self._remove_row(r)).grid(row=i, column=6, padx=2)
+        self.param_rows.append(rv)
+
+    def _remove_row(self, rv):
+        self.param_rows.remove(rv)
+        for w in self.psf.winfo_children(): w.destroy()
+        temp = list(self.param_rows)
+        self.param_rows = []
+        for p in temp:
+            self._add_row({k: v.get() for k, v in p.items()})
+
+    def _save(self):
+        name = self.nombre_var.get().strip()
+        if not name:
+            messagebox.showwarning("Error", "El nombre no puede estar vacío.")
+            return
+        params = []
+        for rv in self.param_rows:
+            params.append({k: v.get() for k, v in rv.items()})
+        if name in config.get("formatos_borrados", []):
+            config["formatos_borrados"].remove(name)
+        config["micro_formats"][name] = {
+            "tipo":        self.tipo_var.get(),
+            "descripcion": self.desc_var.get(),
+            "parametros":  params
+        }
+        save_config(config)
+        self._refresh_list()
+        self.slbl['text'] = f"✔ '{name}' guardado."
+
+    def _new(self):
+        self.nombre_var.set("Nuevo Formato")
+        self.tipo_var.set("simple")
+        self.desc_var.set("")
+        for w in self.psf.winfo_children(): w.destroy()
+        self.param_rows = []
+
+    def _move_up(self):
+        sel = self.listbox.curselection()
+        if not sel or sel[0] == 0: return
+        idx = sel[0]
+        keys = list(config["micro_formats"].keys())
+        keys[idx-1], keys[idx] = keys[idx], keys[idx-1]
+        config["micro_formats"] = {k: config["micro_formats"][k] for k in keys}
+        save_config(config)
+        self._refresh_list()
+        self.listbox.selection_set(idx - 1)
+        self.listbox.see(idx - 1)
+
+    def _move_down(self):
+        sel = self.listbox.curselection()
+        keys = list(config["micro_formats"].keys())
+        if not sel or sel[0] >= len(keys) - 1: return
+        idx = sel[0]
+        keys[idx], keys[idx+1] = keys[idx+1], keys[idx]
+        config["micro_formats"] = {k: config["micro_formats"][k] for k in keys}
+        save_config(config)
+        self._refresh_list()
+        self.listbox.selection_set(idx + 1)
+        self.listbox.see(idx + 1)
+
+    def _sort_az(self):
+        keys = sorted(config["micro_formats"].keys(), key=lambda x: x.lower())
+        config["micro_formats"] = {k: config["micro_formats"][k] for k in keys}
+        save_config(config)
+        self._refresh_list()    
+
+    def _delete(self):
+        sel = self.listbox.curselection()
+        if not sel: return
+        name = self.listbox.get(sel[0])
+        if messagebox.askyesno("Confirmar", f"Eliminar '{name}'?"):
+            config["micro_formats"].pop(name, None)
+            config.setdefault("formatos_borrados", []).append(name)
+            save_config(config)
+            self._refresh_list()
+
+
+# ============================================================
+# EDITOR DE FORMATOS DE CALIDAD
+# ============================================================
+
+class QualityFormatEditor(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Editor de Formatos de Calidad (Defectos)")
+        self.geometry("860x580")
+        self.resizable(True, True)
+        self.transient(parent)
+        self.grab_set()
+        self._build_ui()
+
+    def _build_ui(self):
+        main = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
+        main.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        left = ttk.Frame(main, width=200)
+        main.add(left, weight=1)
+        ttk.Label(left, text="Formatos:", font=("Helvetica", 10, "bold")).pack(anchor=tk.W)
+        lb_frame = ttk.Frame(left)
+        lb_frame.pack(fill=tk.BOTH, expand=True)
+        self.listbox = tk.Listbox(lb_frame, width=22, height=18, selectmode=tk.SINGLE)
+        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        lb_scroll = ttk.Scrollbar(lb_frame, orient="vertical", command=self.listbox.yview)
+        lb_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.listbox.config(yscrollcommand=lb_scroll.set)
+        self.listbox.bind("<<ListboxSelect>>", self._on_select)
+        bf = ttk.Frame(left)
+        bf.pack(fill=tk.X, pady=5)
+        ttk.Button(bf, text="+ Nuevo",  command=self._new,   width=7).pack(side=tk.LEFT, padx=1)
+        ttk.Button(bf, text="Borrar",   command=self._delete,width=7).pack(side=tk.LEFT, padx=1)
+        ttk.Button(bf, text="Subir",    command=self._move_up,  width=6).pack(side=tk.LEFT, padx=1)
+        ttk.Button(bf, text="Bajar",    command=self._move_down,width=6).pack(side=tk.LEFT, padx=1)
+        ttk.Button(bf, text="A-Z", command=self._sort_az, width=5).pack(side=tk.LEFT, padx=1)
+
+        right = ttk.Frame(main)
+        main.add(right, weight=4)
+
+        top = ttk.Frame(right)
+        top.pack(fill=tk.X, pady=5)
+        ttk.Label(top, text="Nombre:").grid(row=0, column=0, sticky=tk.W, padx=5)
+        self.nombre_var = tk.StringVar()
+        ttk.Entry(top, textvariable=self.nombre_var, width=24).grid(row=0, column=1, padx=5)
+        ttk.Label(top, text="Columnas:").grid(row=0, column=2, sticky=tk.W, padx=5)
+        self.cols_var = tk.StringVar(value="2")
+        ttk.Combobox(top, textvariable=self.cols_var,
+                     values=["2", "3"], state="readonly", width=6).grid(row=0, column=3, padx=5)
+        ttk.Label(top, text="Descripción:").grid(row=1, column=0, sticky=tk.W, padx=5, pady=5)
+        self.desc_var = tk.StringVar()
+        ttk.Entry(top, textvariable=self.desc_var, width=55).grid(row=1, column=1, columnspan=3, padx=5)
+
+        hdr = ttk.Frame(right)
+        hdr.pack(fill=tk.X, padx=5, pady=(4,0))
+        ttk.Label(hdr, text="Nombre parámetro", font=("Helvetica", 8, "bold"),
+                  width=28).grid(row=0, column=0, padx=2)
+        ttk.Label(hdr, text="Limit (solo col 3)", font=("Helvetica", 8, "bold"),
+                  width=16).grid(row=0, column=1, padx=2)
+        ttk.Label(hdr, text="Defecto", font=("Helvetica", 8, "bold"),
+                  width=10).grid(row=0, column=2, padx=2)
+
+        cf = ttk.Frame(right)
+        cf.pack(fill=tk.BOTH, expand=True, padx=5)
+        self.pcanvas = tk.Canvas(cf, highlightthickness=0)
+        sb = ttk.Scrollbar(cf, orient="vertical", command=self.pcanvas.yview)
+        self.psf = ttk.Frame(self.pcanvas)
+        self.psf.bind("<Configure>",
+                      lambda e: self.pcanvas.configure(scrollregion=self.pcanvas.bbox("all")))
+        self.pcanvas.create_window((0, 0), window=self.psf, anchor="nw")
+        self.pcanvas.configure(yscrollcommand=sb.set)
+        self.pcanvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.param_rows = []
+
+        pb = ttk.Frame(right)
+        pb.pack(fill=tk.X, padx=5, pady=3)
+        ttk.Button(pb, text="+ Agregar parámetro", command=self._add_row).pack(side=tk.LEFT)
+
+        sf2 = ttk.Frame(right)
+        sf2.pack(fill=tk.X, padx=5, pady=8)
+        ttk.Button(sf2, text="💾 Guardar formato", command=self._save).pack(side=tk.RIGHT)
+        self.slbl = ttk.Label(sf2, text="", foreground="green")
+        self.slbl.pack(side=tk.LEFT)
+
+        self._refresh_list()
+
+    def _refresh_list(self):
+        self.listbox.delete(0, tk.END)
+        for n in config["quality_formats"]:
+            self.listbox.insert(tk.END, n)
+
+    def _on_select(self, event):
+        sel = self.listbox.curselection()
+        if not sel: return
+        name = self.listbox.get(sel[0])
+        fmt  = config["quality_formats"].get(name, {})
+        self.nombre_var.set(name)
+        self.cols_var.set(str(fmt.get("columnas", 2)))
+        self.desc_var.set(fmt.get("descripcion", ""))
+        for w in self.psf.winfo_children(): w.destroy()
+        self.param_rows = []
+        for p in fmt.get("parametros", []):
+            self._add_row(p)
+
+    def _add_row(self, param=None):
+        i = len(self.param_rows)
+        rv = {
+            "nombre":  tk.StringVar(value=param.get("nombre",  "") if param else ""),
+            "limit":   tk.StringVar(value=param.get("limit",   "") if param else ""),
+            "defecto": tk.StringVar(value=param.get("defecto", "") if param else ""),
+        }
+        ttk.Entry(self.psf, textvariable=rv["nombre"],  width=28).grid(row=i, column=0, padx=2, pady=2)
+        ttk.Entry(self.psf, textvariable=rv["limit"],   width=16).grid(row=i, column=1, padx=2, pady=2)
+        ttk.Entry(self.psf, textvariable=rv["defecto"], width=10).grid(row=i, column=2, padx=2, pady=2)
+        ttk.Button(self.psf, text="✕", width=2,
+                   command=lambda r=rv: self._remove_row(r)).grid(row=i, column=3, padx=2)
+        self.param_rows.append(rv)
+
+    def _remove_row(self, rv):
+        self.param_rows.remove(rv)
+        for w in self.psf.winfo_children(): w.destroy()
+        temp = list(self.param_rows)
+        self.param_rows = []
+        for p in temp:
+            self._add_row({k: v.get() for k, v in p.items()})
+
+    def _new(self):
+        self.nombre_var.set("Nuevo Formato")
+        self.cols_var.set("2")
+        self.desc_var.set("")
+        for w in self.psf.winfo_children(): w.destroy()
+        self.param_rows = []
+
+    def _move_up(self):
+        sel = self.listbox.curselection()
+        if not sel or sel[0] == 0: return
+        idx = sel[0]
+        keys = list(config["quality_formats"].keys())
+        keys[idx-1], keys[idx] = keys[idx], keys[idx-1]
+        config["quality_formats"] = {k: config["quality_formats"][k] for k in keys}
+        save_config(config)
+        self._refresh_list()
+        self.listbox.selection_set(idx - 1)
+        self.listbox.see(idx - 1)
+
+    def _move_down(self):
+        sel = self.listbox.curselection()
+        keys = list(config["quality_formats"].keys())
+        if not sel or sel[0] >= len(keys) - 1: return
+        idx = sel[0]
+        keys[idx], keys[idx+1] = keys[idx+1], keys[idx]
+        config["quality_formats"] = {k: config["quality_formats"][k] for k in keys}
+        save_config(config)
+        self._refresh_list()
+        self.listbox.selection_set(idx + 1)
+        self.listbox.see(idx + 1)
+
+    def _sort_az(self):
+        keys = sorted(config["quality_formats"].keys(), key=lambda x: x.lower())
+        config["quality_formats"] = {k: config["quality_formats"][k] for k in keys}
+        save_config(config)
+        self._refresh_list()    
+
+    def _delete(self):
+        sel = self.listbox.curselection()
+        if not sel: return
+        name = self.listbox.get(sel[0])
+        if messagebox.askyesno("Eliminar", f"Eliminar formato '{name}'?"):
+            config["quality_formats"].pop(name, None)
+            config.setdefault("formatos_borrados", []).append(name)
+            save_config(config)
+            self._refresh_list()
+
+    def _save(self):
+        name = self.nombre_var.get().strip()
+        if not name:
+            messagebox.showwarning("Error", "El nombre no puede estar vacío.")
+            return
+        params = []
+        for rv in self.param_rows:
+            p = {k: v.get() for k, v in rv.items()}
+            if p["nombre"].strip():
+                params.append(p)
+        if name in config.get("formatos_borrados", []):
+            config["formatos_borrados"].remove(name)
+        config["quality_formats"][name] = {
+            "columnas":    int(self.cols_var.get()),
+            "descripcion": self.desc_var.get(),
+            "parametros":  params,
+        }
+        save_config(config)
+        self._refresh_list()
+        self.slbl.config(text=f"✔ Formato '{name}' guardado.")
+
+
+# ============================================================
+# SELECTOR DE PRODUCTOS DEL PACKING LIST
+# ============================================================
+
+def resumen_productos(products):
+    """{producto: (lotes_unicos, total_cajas)} a partir de las filas extraídas del PDF."""
+    res = {}
+    for p in products:
+        lotes, cajas = res.get(p["producto"], ([], 0.0))
+        if p["lote"] not in lotes:
+            lotes.append(p["lote"])
+        try:
+            cajas += float(p["cantidad"])
+        except (TypeError, ValueError):
+            pass
+        res[p["producto"]] = (lotes, cajas)
+    return res
+
+
+class ProductSelectorDialog(tk.Toplevel):
+    """Permite elegir qué productos del PL cargar. self.result = lista elegida o None si se cancela."""
+
+    def __init__(self, parent, productos, resumen, preseleccion=None):
+        super().__init__(parent)
+        self.title("Elegir productos del Packing List")
+        self.transient(parent)
+        self.resizable(True, True)
+        self.result = None
+        preseleccion = set(preseleccion) if preseleccion else set(productos)
+
+        ttk.Label(self, text="¿Qué productos quieres cargar?",
+                  font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(12, 6))
+
+        self.var_todos = tk.BooleanVar(value=len(preseleccion) == len(productos))
+        ttk.Checkbutton(self, text="Todos los productos", variable=self.var_todos,
+                        command=self._toggle_todos).pack(anchor=tk.W, padx=12)
+        ttk.Separator(self).pack(fill=tk.X, padx=12, pady=6)
+
+        body = ttk.Frame(self)
+        body.pack(fill=tk.BOTH, expand=True, padx=12)
+        self.vars = {}
+        for i, prod in enumerate(productos):
+            lotes, cajas = resumen.get(prod, ([], 0))
+            v = tk.BooleanVar(value=prod in preseleccion)
+            self.vars[prod] = v
+            ttk.Checkbutton(body, text=prod, variable=v, command=self._sync_todos).grid(
+                row=i * 2, column=0, sticky=tk.W, pady=(4, 0))
+            ttk.Button(body, text="⚡ Solo este", style="Small.TButton",
+                       command=lambda p=prod: self._solo(p)).grid(row=i * 2, column=1, padx=(10, 0), sticky=tk.E)
+            ttk.Label(body, text=f"    Lotes: {', '.join(lotes)}  ·  {int(cajas)} cajas",
+                      font=("Segoe UI", 8, "italic")).grid(row=i * 2 + 1, column=0, sticky=tk.W)
+        body.columnconfigure(0, weight=1)
+
+        btns = ttk.Frame(self)
+        btns.pack(fill=tk.X, padx=12, pady=12)
+        ttk.Button(btns, text="Cargar seleccionados", style="Accent.TButton",
+                   command=self._ok).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
+
+        self.bind("<Return>", lambda e: self._ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.update_idletasks()
+        try:
+            x = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
+            y = parent.winfo_rooty() + 80
+            self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        except Exception:
+            pass
+        self.grab_set()
+
+    def _toggle_todos(self):
+        for v in self.vars.values():
+            v.set(self.var_todos.get())
+
+    def _sync_todos(self):
+        self.var_todos.set(all(v.get() for v in self.vars.values()))
+
+    def _solo(self, prod):
+        self.result = [prod]
+        self.destroy()
+
+    def _ok(self):
+        elegidos = [p for p, v in self.vars.items() if v.get()]
+        if not elegidos:
+            messagebox.showwarning("Sin productos", "Marca al menos un producto.", parent=self)
+            return
+        self.result = elegidos
+        self.destroy()
