@@ -1074,7 +1074,7 @@ def extract_data_from_pdf(pdf_path):
 # ============================================================
 
 class MicrobiologyInputDialog(tk.Toplevel):
-    def __init__(self, parent, productos_lotes, productos_formatos, cliente, micro_history):
+    def __init__(self, parent, productos_lotes, productos_formatos, cliente, micro_history, existing_results=None):
         super().__init__(parent)
         self.title("Resultados Microbiológicos")
         self.geometry("980x680")  # Cambiado a 980px para dar margen a n1...n5
@@ -1092,6 +1092,7 @@ class MicrobiologyInputDialog(tk.Toplevel):
         self.productos_lotes    = productos_lotes
         self.productos_formatos = productos_formatos
         self.micro_history      = micro_history
+        self.existing_results   = existing_results or {}
         self.confirmed          = False
         self.vars               = {}
         self.formato_vars       = {}
@@ -1309,7 +1310,9 @@ class MicrobiologyInputDialog(tk.Toplevel):
 
     def _build_lot_tab(self, parent, producto, lote, params, tipo):
         hist_key = (self.cliente.lower().strip(), _normalizar_producto(producto), lote)
-        hist     = self.micro_history.get(hist_key, {})
+        hist     = dict(self.micro_history.get(hist_key, {}))
+        # Lo ya digitado en esta sesión manda sobre el historial
+        hist.update(self.existing_results.get(producto, {}).get(lote, {}))
 
         # Barra superior con historial y botones copiar/pegar
         top_bar = ttk.Frame(parent)
@@ -1924,6 +1927,96 @@ def _detect_quality_format(producto, cliente=""):
 
     quality_keys = list(config.get('quality_formats', {}).keys())
     return quality_keys[0] if quality_keys else ''
+# ============================================================
+# SELECTOR DE PRODUCTOS DEL PACKING LIST
+# ============================================================
+
+def resumen_productos(products):
+    """{producto: (lotes_unicos, total_cajas)} a partir de las filas extraídas del PDF."""
+    res = {}
+    for p in products:
+        lotes, cajas = res.get(p["producto"], ([], 0.0))
+        if p["lote"] not in lotes:
+            lotes.append(p["lote"])
+        try:
+            cajas += float(p["cantidad"])
+        except (TypeError, ValueError):
+            pass
+        res[p["producto"]] = (lotes, cajas)
+    return res
+
+
+class ProductSelectorDialog(tk.Toplevel):
+    """Permite elegir qué productos del PL cargar. self.result = lista elegida o None si se cancela."""
+
+    def __init__(self, parent, productos, resumen, preseleccion=None):
+        super().__init__(parent)
+        self.title("Elegir productos del Packing List")
+        self.transient(parent)
+        self.resizable(True, True)
+        self.result = None
+        preseleccion = set(preseleccion) if preseleccion else set(productos)
+
+        ttk.Label(self, text="¿Qué productos quieres cargar?",
+                  font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(12, 6))
+
+        self.var_todos = tk.BooleanVar(value=len(preseleccion) == len(productos))
+        ttk.Checkbutton(self, text="Todos los productos", variable=self.var_todos,
+                        command=self._toggle_todos).pack(anchor=tk.W, padx=12)
+        ttk.Separator(self).pack(fill=tk.X, padx=12, pady=6)
+
+        body = ttk.Frame(self)
+        body.pack(fill=tk.BOTH, expand=True, padx=12)
+        self.vars = {}
+        for i, prod in enumerate(productos):
+            lotes, cajas = resumen.get(prod, ([], 0))
+            v = tk.BooleanVar(value=prod in preseleccion)
+            self.vars[prod] = v
+            ttk.Checkbutton(body, text=prod, variable=v, command=self._sync_todos).grid(
+                row=i * 2, column=0, sticky=tk.W, pady=(4, 0))
+            ttk.Button(body, text="⚡ Solo este", style="Small.TButton",
+                       command=lambda p=prod: self._solo(p)).grid(row=i * 2, column=1, padx=(10, 0), sticky=tk.E)
+            ttk.Label(body, text=f"    Lotes: {', '.join(lotes)}  ·  {int(cajas)} cajas",
+                      font=("Segoe UI", 8, "italic")).grid(row=i * 2 + 1, column=0, sticky=tk.W)
+        body.columnconfigure(0, weight=1)
+
+        btns = ttk.Frame(self)
+        btns.pack(fill=tk.X, padx=12, pady=12)
+        ttk.Button(btns, text="Cargar seleccionados", style="Accent.TButton",
+                   command=self._ok).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
+
+        self.bind("<Return>", lambda e: self._ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.update_idletasks()
+        try:
+            x = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
+            y = parent.winfo_rooty() + 80
+            self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        except Exception:
+            pass
+        self.grab_set()
+
+    def _toggle_todos(self):
+        for v in self.vars.values():
+            v.set(self.var_todos.get())
+
+    def _sync_todos(self):
+        self.var_todos.set(all(v.get() for v in self.vars.values()))
+
+    def _solo(self, prod):
+        self.result = [prod]
+        self.destroy()
+
+    def _ok(self):
+        elegidos = [p for p, v in self.vars.items() if v.get()]
+        if not elegidos:
+            messagebox.showwarning("Sin productos", "Marca al menos un producto.", parent=self)
+            return
+        self.result = elegidos
+        self.destroy()
+
+
 # Paletas de la app: los nombres del selector salen de estas claves.
 TEMAS = {
     "Frutiger Aero":     {"bg": "#D4E6F1", "bg2": "#EAF2F8", "accent": "#3498DB", "fg": "#154360", "entry_bg": "#FFFFFF", "entry_fg": "#154360", "success": "#1E7C42", "done_bg": "#C8DFF0", "btn_txt": "white", "status": "#255F96", "work": "#1A4F7A"},
@@ -2035,6 +2128,9 @@ class COAGeneratorApp:
         self._micro_formatos     = {}
         self._productos_lotes    = {}
         self._productos_agg      = {}
+        self.selected_products   = None
+        self.last_generated_files = []
+        self._quality_frames     = {}
 
         style = ttk.Style()
         try:
@@ -2313,6 +2409,9 @@ class COAGeneratorApp:
         self.btn_sel_pdf = self._crear_boton_icono(row1, "Seleccionar PDF", "folder.png", self.select_pdf, emoji="📂")
         self.btn_sel_pdf.pack(side=tk.LEFT, padx=(0,6))
         
+        self.recent_button = ttk.Button(row1, text="⚡ Recientes", command=self.open_recent_pdfs_menu)
+        self.recent_button.pack(side=tk.LEFT, padx=(0,6))
+
         self.view_pdf_button = self._crear_boton_icono(row1, "Ver PDF", "view.png", self.open_selected_pdf, state=tk.DISABLED, emoji="👁")
         self.view_pdf_button.pack(side=tk.LEFT, padx=(0,10))
         
@@ -2330,7 +2429,7 @@ class COAGeneratorApp:
         row2 = ttk.Frame(s2)
         row2.pack(fill=tk.X)
         
-        self.process_button = self._crear_boton_icono(row2, "Cargar Datos del PDF", "load.png", self.process_pdf, state=tk.DISABLED, emoji="⬇")
+        self.process_button = self._crear_boton_icono(row2, "Elegir Productos / Recargar", "load.png", lambda: self.process_pdf(elegir=True), state=tk.DISABLED, emoji="🔄")
         self.process_button.pack(side=tk.LEFT, padx=(0,12))
         
         self.summary_text = tk.Text(s2, height=4, state=tk.DISABLED,
@@ -2471,8 +2570,9 @@ class COAGeneratorApp:
         self.product_widgets[producto]['label_var'].set(texto)
         self.product_widgets[producto]['button'].configure(style="Success.TButton")
 
-        if 'preview_btn' in self.product_widgets[producto]:
-            self.product_widgets[producto]['preview_btn'].configure(state=tk.NORMAL)
+        for k in ('preview_btn', 'clear_btn'):
+            if k in self.product_widgets[producto]:
+                self.product_widgets[producto][k].configure(state=tk.NORMAL)
 
         cliente_actual = self.all_data.get("general_info", {}).get("cliente", "")
         if is_camerican(cliente_actual):
@@ -2863,15 +2963,79 @@ class COAGeneratorApp:
             initialdir=config.get("pdf_folder", "")
         )
         if path:
-            self.pdf_path.set(os.path.basename(path))
-            self.full_pdf_path = path
-            self.process_button['state']  = tk.NORMAL
-            self.view_pdf_button['state'] = tk.NORMAL
-            self.status_label['text']     = "PDF seleccionado. Presiona 'Cargar Datos'."
-            self._set_step_done(1, True)
-            self.clear_products()
-        else:
-            self.view_pdf_button['state'] = tk.DISABLED
+            self.load_pdf(path)
+
+    def load_pdf(self, path):
+        """Selecciona un PDF y carga sus datos de inmediato (sin el clic extra del Paso 2)."""
+        if not path or not os.path.exists(path):
+            messagebox.showwarning("PDF no encontrado", f"No existe el archivo:\n{path}")
+            return
+        self.pdf_path.set(os.path.basename(path))
+        self.full_pdf_path = path
+        self.selected_products = None
+        self.process_button['state']  = tk.NORMAL
+        self.view_pdf_button['state'] = tk.NORMAL
+        self._set_step_done(1, True)
+        self._add_recent_pdf(path)
+        self.process_pdf(elegir=True)
+
+    def _add_recent_pdf(self, path):
+        recientes = [p for p in config.get("recent_pdfs", []) if os.path.normcase(p) != os.path.normcase(path)]
+        config["recent_pdfs"] = ([path] + recientes)[:10]
+        try:
+            save_config(config)
+        except Exception as e:
+            logging.error(f"No se pudo guardar recientes: {e}")
+
+    def open_recent_pdfs_menu(self):
+        """Menú con los últimos PDFs abiertos y los más nuevos de la carpeta de Packing Lists."""
+        menu = tk.Menu(self.root, tearoff=0)
+        vistos = set()
+
+        def _item(path):
+            try:
+                fecha = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%d/%m %H:%M")
+            except OSError:
+                fecha = "--"
+            menu.add_command(label=f"{fecha}   {os.path.basename(path)}",
+                             command=lambda p=path: self.load_pdf(p))
+            vistos.add(os.path.normcase(path))
+
+        recientes = [p for p in config.get("recent_pdfs", []) if os.path.exists(p)]
+        if recientes:
+            menu.add_command(label="Abiertos recientemente", state=tk.DISABLED)
+            for p in recientes[:8]:
+                _item(p)
+
+        carpeta = config.get("pdf_folder", "")
+        nuevos = []
+        if carpeta and os.path.isdir(carpeta):
+            try:
+                nuevos = sorted((os.path.join(carpeta, f) for f in os.listdir(carpeta)
+                                 if f.lower().endswith(".pdf")),
+                                key=os.path.getmtime, reverse=True)
+            except OSError:
+                nuevos = []
+        nuevos = [p for p in nuevos if os.path.normcase(p) not in vistos][:8]
+        if nuevos:
+            if recientes:
+                menu.add_separator()
+            menu.add_command(label="Más nuevos en la carpeta de Packing Lists", state=tk.DISABLED)
+            for p in nuevos:
+                _item(p)
+
+        if not recientes and not nuevos:
+            menu.add_command(label="(sin PDFs recientes)", state=tk.DISABLED)
+        if recientes:
+            menu.add_separator()
+            menu.add_command(label="Limpiar recientes", command=self._clear_recent_pdfs)
+        x = self.recent_button.winfo_rootx()
+        y = self.recent_button.winfo_rooty() + self.recent_button.winfo_height()
+        menu.tk_popup(x, y)
+
+    def _clear_recent_pdfs(self):
+        config["recent_pdfs"] = []
+        save_config(config)
 
     def open_output_folder(self):
         folder = self.output_folder.get()
@@ -2887,15 +3051,12 @@ class COAGeneratorApp:
         """Construye los campos de defectos, soportando modo manual y modo plantilla (Camerican)"""
         fmt_nombre = self.quality_formato.get(producto, tk.StringVar()).get()
 
-        # Encontrar frames
-        parent_frame = None
-        brix_frame = None
-        for w in self.brix_ph_frame.winfo_children():
-            if hasattr(w, "_quality_fields_frame") and w.cget("text").startswith(producto[:50]):
-                parent_frame = w._quality_fields_frame
-                brix_frame = getattr(w, "_brix_frame", None)
-                break
-        if not parent_frame: return
+        # Encontrar frames del producto (por diccionario: dos productos pueden compartir los primeros 50 caracteres)
+        sep = getattr(self, "_quality_frames", {}).get(producto)
+        if sep is None or not hasattr(sep, "_quality_fields_frame"):
+            return
+        parent_frame = sep._quality_fields_frame
+        brix_frame = getattr(sep, "_brix_frame", None)
 
         # Limpiar Frames
         for w in parent_frame.winfo_children(): w.destroy()
@@ -2998,8 +3159,8 @@ class COAGeneratorApp:
             add_row.pack(anchor=tk.W, padx=4, pady=(4,0))
             self._crear_boton_icono(add_row, "Agregar parámetro", "add.png", lambda p=producto, pf=parent_frame, n=ncols: self._add_quality_param(p, pf, n), style="Small.TButton", emoji="+").pack(side=tk.LEFT)
 
-    def _add_quality_param(self, producto, parent_frame, ncols):
-        """Agrega un campo de parámetro extra al final de la lista."""
+    def _add_quality_param(self, producto, parent_frame, ncols, nombre="", valor=""):
+        """Agrega un campo de parámetro extra al final de la lista (opcionalmente precargado)."""
         # Insertar antes del botón de agregar (último widget)
         widgets = parent_frame.winfo_children()
         add_btn_frame = widgets[-1] if widgets else None
@@ -3014,7 +3175,7 @@ class COAGeneratorApp:
         ttk.Entry(row, textvariable=nombre_var, width=30).pack(side=tk.LEFT)
         if ncols == 3:
             ttk.Label(row, text="", width=12).pack(side=tk.LEFT, padx=(0,4))
-        val_var = tk.StringVar()
+        val_var = tk.StringVar(value=valor)
         ttk.Entry(row, textvariable=val_var, width=10).pack(side=tk.LEFT)
 
         # Registrar con clave dinámica — se actualiza al escribir el nombre
@@ -3026,6 +3187,8 @@ class COAGeneratorApp:
             if new_key and k in self.quality_vars[producto]:
                 self.quality_vars[producto][new_key] = self.quality_vars[producto].pop(k)
         nombre_var.trace_add("write", _update_key)
+        if nombre:
+            nombre_var.set(nombre)
         self._refresh_nav()
 
 
@@ -3082,10 +3245,15 @@ class COAGeneratorApp:
             self.output_folder.set(path)
             self.check_if_ready_to_generate()
 
-    def process_pdf(self):
-        """Procesa el PDF mostrando feedback visual de carga para evitar la sensación de congelamiento."""
+    def process_pdf(self, elegir=True, seleccion=None):
+        """
+        Extrae el PDF y carga los productos. Con 2+ productos abre el selector
+        (salvo que venga `seleccion`, p. ej. al restaurar la sesión).
+        """
+        if not self.full_pdf_path:
+            return
         self.clear_products()
-        
+
         # 1. Feedback visual: cambiar cursor a reloj de arena y desactivar botón temporalmente
         self.root.config(cursor="watch")
         self.process_button['state'] = tk.DISABLED
@@ -3097,13 +3265,30 @@ class COAGeneratorApp:
             if not self.all_data.get("products"):
                 messagebox.showerror("Error de Lectura", "No se pudieron extraer productos del PDF.")
                 return
+            todos = sorted(set(p['producto'] for p in self.all_data['products']))
+            if seleccion is not None:
+                productos = [p for p in todos if p in seleccion] or todos
+            elif len(todos) > 1 and elegir:
+                self.root.config(cursor="")
+                dlg = ProductSelectorDialog(self.root, todos, resumen_productos(self.all_data['products']),
+                                            preseleccion=self.selected_products or None)
+                self.root.wait_window(dlg)
+                if dlg.result is None:
+                    self.status_label['text'] = "Carga cancelada. Usa 'Elegir Productos / Recargar' para volver a intentarlo."
+                    self.all_data = {}
+                    return
+                productos = [p for p in todos if p in dlg.result]
+            else:
+                productos = todos
+            self.selected_products = productos
             self.update_summary_text()
             self._fill_editable_fields()
             self._show_step_25()
-            productos = sorted(set(p['producto'] for p in self.all_data['products']))
             for prod in productos:
                 self.add_product_widget(prod)
-            self.status_label['text']     = f"Se encontraron {len(productos)} producto(s). Asigne plantillas."
+            omitidos = len(todos) - len(productos)
+            extra = f" ({omitidos} omitido(s))" if omitidos else ""
+            self.status_label['text']     = f"{len(productos)} producto(s) cargado(s){extra}. Asigne plantillas."
             self._set_step_done(2, True)
             embarque_v = self.edit_embarque.get().strip() or self.all_data["general_info"].get("embarque","")
             po_v       = self.edit_po.get().strip()       or self.all_data["general_info"].get("po","")
@@ -3141,13 +3326,15 @@ class COAGeneratorApp:
         self.quality_vars    = {}
         self.camerican_template_data = {} 
         
-        productos = sorted(set(p["producto"] for p in self.all_data.get("products", [])))
+        productos = self._productos_cargados()
         cliente_actual = self.all_data.get("general_info", {}).get("cliente", "")
         es_camerican   = is_camerican(cliente_actual)
+        self._quality_frames = {}
 
         for i, prod in enumerate(productos):
             sep = ttk.LabelFrame(self.brix_ph_frame, text=prod[:50], padding=6)
             sep.pack(fill=tk.X, pady=4, padx=4)
+            self._quality_frames[prod] = sep
 
             # Frame Brix / pH
             row_bp = ttk.Frame(sep)
@@ -3290,8 +3477,13 @@ class COAGeneratorApp:
             lambda p=producto: self._preview_template(p),
             style="Small.TButton", size=(16, 16), emoji="👁️"
         )
-        btn_prev.pack(side=tk.LEFT, padx=(4, 6))
+        btn_prev.pack(side=tk.LEFT, padx=(4, 2))
         btn_prev.configure(state=tk.DISABLED) # Se activa solo cuando hay ruta válida
+
+        btn_quitar = ttk.Button(top_row, text="✖", width=3, style="Small.TButton",
+                                command=lambda p=producto: self._clear_template_for_product(p))
+        btn_quitar.pack(side=tk.LEFT, padx=(0, 6))
+        btn_quitar.configure(state=tk.DISABLED)
 
         # Selector desplegable directo de plantillas
         tmps = self._get_available_templates()
@@ -3308,6 +3500,7 @@ class COAGeneratorApp:
         self.product_widgets[producto] = {
             'button': btn, 'label_var': lv, 'path': '',
             'preview_btn': btn_prev,
+            'clear_btn': btn_quitar,
             'micro_formato': list(config["micro_formats"].keys())[0]
         }
 
@@ -3330,6 +3523,28 @@ class COAGeneratorApp:
             self._set_template_for_product(producto, auto_path, auto=True)
         else:
             lv.set("Ninguna plantilla seleccionada.")
+
+    def _clear_template_for_product(self, producto):
+        """Desasigna la plantilla: el producto se omitirá al generar."""
+        w = self.product_widgets.get(producto)
+        if not w:
+            return
+        w['path'] = ''
+        w['label_var'].set("Sin plantilla — se omitirá al generar.")
+        w['button'].configure(style="TButton")
+        for k in ('preview_btn', 'clear_btn'):
+            if k in w:
+                w[k].configure(state=tk.DISABLED)
+        self.check_if_ready_to_generate()
+
+    def _productos_cargados(self):
+        """Productos elegidos en el selector (o todos los del PDF)."""
+        todos = sorted(set(p["producto"] for p in self.all_data.get("products", [])))
+        sel = getattr(self, "selected_products", None)
+        return [p for p in todos if p in sel] if sel else todos
+
+    def _productos_con_plantilla(self):
+        return {p for p, w in self.product_widgets.items() if w.get('path')}
 
     def select_template(self, producto):
         path = filedialog.askopenfilename(
@@ -3410,13 +3625,70 @@ class COAGeneratorApp:
                 "sello":          self.edit_sello.get(),
                 "recorder":       self.edit_recorder.get(),
                 "palletized":     self.edit_palletized.get(),
+                "fecha_embarque": self.edit_fecha.get(),
+                "selected_products": list(self.selected_products or []),
                 "templates":      {p: w["path"] for p, w in self.product_widgets.items()},
                 "micro_formatos": self._micro_formatos,
                 "micro_results":  self._micro_results,
+                "calidad":        self._snapshot_calidad(),
             }
             save_session_data(session, APP_DIR)
-        except Exception:
-            pass
+        except Exception as e:
+            logging.error(f"No se pudo guardar la sesión: {e}")
+
+    def _snapshot_calidad(self):
+        """Formato, Brix/pH y defectos de cada producto en un dict serializable."""
+        out = {}
+        for prod, fmt_var in self.quality_formato.items():
+            bp = self.brix_ph_vars.get(prod, {})
+            if "camerican" in bp:
+                brix_ph = {"camerican": {k: v.get() for k, v in bp["camerican"].items()}}
+            else:
+                brix_ph = {k: v.get() for k, v in bp.items() if hasattr(v, "get")}
+            q = self.quality_vars.get(prod, {})
+            if "__camerican_matrix__" in q:
+                defectos = {"__camerican_matrix__": {p: {f: v.get() for f, v in fd.items()}
+                                                      for p, fd in q["__camerican_matrix__"].items()}}
+            else:
+                defectos = {k: v.get() for k, v in q.items()
+                            if not k.startswith("__extra_") and hasattr(v, "get")}
+            out[prod] = {"formato": fmt_var.get(), "brix_ph": brix_ph, "defectos": defectos}
+        return out
+
+    def _aplicar_calidad(self, prod, datos):
+        """Carga en pantalla formato, Brix/pH y defectos guardados (sesión o historial)."""
+        if prod not in self.quality_formato or not datos:
+            return
+        fmt = datos.get("formato", "")
+        if fmt and fmt != self.quality_formato[prod].get():
+            self.quality_formato[prod].set(fmt)
+            self._build_quality_fields(prod)
+        bp_vars = self.brix_ph_vars.get(prod, {})
+        bp = datos.get("brix_ph", {})
+        if "camerican" in bp and "camerican" in bp_vars:
+            for k, v in bp["camerican"].items():
+                if k in bp_vars["camerican"]:
+                    bp_vars["camerican"][k].set(v)
+        else:
+            for k in ("brix", "ph"):
+                if k in bp and k in bp_vars:
+                    bp_vars[k].set(bp[k])
+        q_vars = self.quality_vars.get(prod, {})
+        defectos = datos.get("defectos", {})
+        if "__camerican_matrix__" in defectos and "__camerican_matrix__" in q_vars:
+            for p, fd in defectos["__camerican_matrix__"].items():
+                for f, v in fd.items():
+                    if f in q_vars["__camerican_matrix__"].get(p, {}):
+                        q_vars["__camerican_matrix__"][p][f].set(v)
+            return
+        sep = self._quality_frames.get(prod)
+        ncols = config["quality_formats"].get(self.quality_formato[prod].get(), {}).get("columnas", 2)
+        for nombre, valor in defectos.items():
+            if nombre in q_vars:
+                q_vars[nombre].set(valor)
+            elif sep is not None and nombre.strip():
+                # parámetro extra agregado a mano
+                self._add_quality_param(prod, sep._quality_fields_frame, ncols, nombre=nombre, valor=valor)
 
     def load_session(self):
         """Carga sesion guardada. Devuelve dict o None."""
@@ -3448,29 +3720,35 @@ class COAGeneratorApp:
         self.pdf_path.set(os.path.basename(pdf))
         self.process_button["state"]  = tk.NORMAL
         self.view_pdf_button["state"] = tk.NORMAL
-        self.output_folder.set(session.get("output_folder", ""))
-        try:
-            self.all_data = extract_data_from_pdf(pdf)
-        except Exception:
-            messagebox.showerror("Error", "No se pudo recargar el PDF de la sesion.")
+        self._set_step_done(1, True)
+        if session.get("output_folder"):
+            self.output_folder.set(session["output_folder"])
+        # 1. Releer el PDF con los mismos productos elegidos (sin mostrar el selector)
+        self.process_pdf(elegir=False, seleccion=session.get("selected_products") or None)
+        if not self.all_data.get("products"):
             return
+        # 2. Recién ahora pisar los campos con lo editado (antes _fill_editable_fields los sobreescribía)
         self.edit_embarque.set(emb)
         self.edit_cliente.set(cli)
         self.edit_po.set(po)
+        self.edit_fecha.set(session.get("fecha_embarque", self.edit_fecha.get()))
         self.edit_contenedor.set(session.get("contenedor", ""))
         self.edit_sello.set(session.get("sello", ""))
         self.edit_recorder.set(session.get("recorder", ""))
         self.edit_palletized.set(session.get("palletized", "pallet"))
-        self._show_step_25()
-        self._fill_editable_fields()
-        self.update_summary_text()
+        # 3. Plantillas: respetar las asignadas y también las quitadas a propósito
         templates = session.get("templates", {})
-        productos = sorted({p["producto"] for p in self.all_data.get("products", [])})
-        for prod in productos:
-            self.add_product_widget(prod)
-            path = templates.get(prod, "")
+        for prod in self.product_widgets:
+            if prod not in templates:
+                continue
+            path = templates[prod]
             if path and os.path.exists(path):
                 self._set_template_for_product(prod, path)
+            elif not path:
+                self._clear_template_for_product(prod)
+        # 4. Calidad (después de las plantillas: Camerican reconstruye campos al asignarlas)
+        for prod, datos in session.get("calidad", {}).items():
+            self._aplicar_calidad(prod, datos)
         self._micro_formatos = session.get("micro_formatos", {})
         self._micro_results  = session.get("micro_results",  {})
         if self._micro_results:
@@ -3496,6 +3774,7 @@ class COAGeneratorApp:
         self.pdf_path.set("")
         self.full_pdf_path = ""
         self.all_data      = {}
+        self.selected_products = None
         self.last_generated_file = None
         # Resetear campos editables
         for var in [self.edit_embarque, self.edit_cliente, self.edit_po,
@@ -3608,7 +3887,7 @@ class COAGeneratorApp:
     def open_micro_dialog(self):
         """Paso 5: abre la ventana de microbiología para ingresar o revisar."""
         self._prepare_lotes()
-        cliente_actual = self.all_data["general_info"].get("cliente", "")
+        cliente_actual = self.edit_cliente.get().strip() or self.all_data["general_info"].get("cliente", "")
         # Si ya se eligió un formato antes, usarlo; si no, auto-detectar por cliente
         productos_formatos = {
             p: self._micro_formatos[p] if p in self._micro_formatos
@@ -3618,9 +3897,9 @@ class COAGeneratorApp:
         micro_history = load_micro_history()
         dialogo = MicrobiologyInputDialog(
             self.root, self._productos_lotes, productos_formatos,
-            cliente_actual, micro_history
+            cliente_actual, micro_history,
+            existing_results=self._micro_results,   # conserva lo ya digitado o restaurado
         )
-        # Pre-llenar con resultados ya ingresados si los hay
         self.root.wait_window(dialogo)
 
         if dialogo.confirmed:
@@ -3642,21 +3921,18 @@ class COAGeneratorApp:
         if not self.output_folder.get() or not os.path.isdir(self.output_folder.get()):
             problemas.append("\u26a0 Carpeta de destino no existe o no está configurada.")
             
-        productos_omitidos = 0
         for prod, w in self.product_widgets.items():
-            if not w['path']:
-                productos_omitidos += 1
-            elif not os.path.exists(w['path']):
+            if w['path'] and not os.path.exists(w['path']):
                 problemas.append(f"\u26a0 '{prod[:40]}': plantilla no encontrada en disco.")
-                
-        if productos_omitidos > 0:
-            problemas.append(f"\u2139 Información: Hay {productos_omitidos} producto(s) sin plantilla que NO se generarán.")
-            
+
         if not self.product_widgets:
             problemas.append("\u26a0 No hay productos cargados.")
+        activos = self._productos_con_plantilla()
 
         # --- 1. VALIDACIÓN DE CALIDAD FUERA DE ESPECIFICACIONES (CAMERICAN) ---
         for prod, q_vars in self.quality_vars.items():
+            if prod not in activos:
+                continue
             fmt_calidad = self.quality_formato.get(prod, tk.StringVar()).get()
             
             if fmt_calidad == "* Plantilla (Camerican) *" and "__camerican_matrix__" in q_vars:
@@ -3678,6 +3954,8 @@ class COAGeneratorApp:
         # --- 2. NUEVO: DETECCIÓN DE CAMPOS DE CALIDAD EN BLANCO ---
         campos_vacios = []
         for prod, q_vars in self.quality_vars.items():
+            if prod not in activos:
+                continue
             fmt_calidad = self.quality_formato.get(prod, tk.StringVar()).get()
             
             # Revisar Brix y pH
@@ -3770,8 +4048,10 @@ class COAGeneratorApp:
 
             for producto, widgets in self.product_widgets.items():
                 template_path = widgets['path']
-                if not template_path or not os.path.exists(template_path):
-                    messagebox.showwarning("Plantilla Inválida", f"No se encontró la plantilla para '{producto}'.")
+                if not template_path:
+                    continue  # omitido a propósito por el usuario
+                if not os.path.exists(template_path):
+                    logging.error(f"Plantilla no encontrada para '{producto}': {template_path}")
                     continue
 
                 df = [p for p in self.all_data['products'] if p['producto'] == producto]
@@ -3909,7 +4189,7 @@ class COAGeneratorApp:
                 generated_files += 1
                 generated_files_paths.append(output_path)
                 # Actualizar barra de progreso
-                pct = int(generated_files / max(len(self.product_widgets), 1) * 100)
+                pct = int(generated_files / max(len(self._productos_con_plantilla()), 1) * 100)
                 self.progress_bar['value'] = pct
                 self.root.update()  # <-- EL TRUCO MAGICO ANTI-CONGELAMIENTO
 
