@@ -176,8 +176,9 @@ def datos_banda(m):
         ("Temp. recorder", m["recorder"]),
         ("Load", m["carga"]),
         ("Net weight / case", f"{unidad} kg" if unidad else ""),
-        ("Net / gross weight", (f"{_miles(m['neto'])} / {_miles(m['bruto'])} kg" if m["bruto"] else
-                                f"{_miles(m['neto'])} kg") if m["neto"] else ""),
+        ("Net / gross weight" if m["bruto"] else "Net weight",
+         (f"{_miles(m['neto'])} / {_miles(m['bruto'])} kg" if m["bruto"] else f"{_miles(m['neto'])} kg")
+         if m["neto"] else ""),
         ("Production", _rango(m["rango_prod"])),
         ("Best before", _rango(m["rango_venc"])),
     ]
@@ -475,20 +476,23 @@ def generar_pdf(m, ruta):
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 2.5),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5), ("LEFTPADDING", (0, 0), (-1, -1), 4),
     ]))
-    tit_q = P("<b>Quality</b> <font size=7.5 color='#%s'>(average of all lots)</font>" % GRIS, raw=True, size=9.5)
+    tit_q = P(("<b>Quality</b> <font size=7.5 color='#%s'>(average of all lots)</font>" % GRIS
+                  if len(m["lotes"]) > 1 else "<b>Quality</b>"), raw=True, size=9.5)
     pest = Table([[P("PESTICIDES DECLARATION", size=7, bold=True, color=azul)],
                   [P(m["pesticidas"], size=9.5, bold=True, leading=12.5)]], colWidths=[ancho * 0.44])
     pest.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 1.2, azul), ("LEFTPADDING", (0, 0), (-1, -1), 9),
                               ("TOPPADDING", (0, 0), (-1, 0), 8), ("BOTTOMPADDING", (0, -1), (-1, -1), 9)]))
     organo = [P(f"<b>{_esc(par)}:</b> {_esc(txt)}", raw=True, size=8, color=colors.HexColor("#333333"))
               for par, txt in m["organoleptico"]]
+    if not m.get("pesticidas"):          # sin declaración de pesticidas: solo organoléptico
+        pest = ""
     if largo:
         dos = Table([[pest, organo]], colWidths=[ancho * 0.46, ancho * 0.54])
         dos.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
                                  ("LEFTPADDING", (1, 0), (1, 0), 12)]))
         h += [dos, Spacer(1, 10), tit_q, Spacer(1, 3), qt]
     else:
-        der = [Spacer(1, 15), pest, Spacer(1, 7)] + organo
+        der = ([Spacer(1, 15), pest, Spacer(1, 7)] if pest else [Spacer(1, 15)]) + organo
         dos = Table([[[tit_q, Spacer(1, 3), qt], der]], colWidths=[ancho * 0.54, ancho * 0.46])
         dos.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
                                  ("RIGHTPADDING", (0, 0), (0, 0), 10), ("RIGHTPADDING", (1, 0), (1, 0), 0)]))
@@ -507,7 +511,9 @@ def generar_pdf(m, ruta):
     for fila in filas:
         data.append([P(x, size=tam + 0.5, bold=(i == 0), align=1 if i else 0) for i, x in enumerate(fila)])
     fijos = 2 if n_series else 1
-    anchos_fijos = [0.95 * inch, 0.32 * inch] if n_series else [0.62 * inch]
+    largo_lote = max((len(str(l["lote"])) for l in m["lotes"]), default=5)
+    w_lote = max(0.62, 0.09 * largo_lote + 0.15) * inch
+    anchos_fijos = [0.95 * inch, 0.32 * inch] if n_series else [w_lote]
     resto = (ancho - sum(anchos_fijos)) / max(1, len(enc) - fijos)
     col_w = anchos_fijos + [resto] * (len(enc) - fijos)
     nrep = 1 + len(specs)
@@ -533,7 +539,8 @@ def generar_pdf(m, ruta):
           Spacer(1, 3), mt, Spacer(1, 8)]
 
     notas = ("Neg. = negative; ND = not detected; Y+M = combined yeast and mold. "
-             f"Covers all {n_lotes} lot{'s' if n_lotes != 1 else ''} ({_miles(m['cajas'])} cases)"
+             + (f"Covers all {n_lotes} lots ({_miles(m['cajas'])} cases)" if n_lotes != 1 else
+                f"Covers lot {m['lotes'][0]['lote'] if m['lotes'] else ''} ({_miles(m['cajas'])} cases)")
              + (f" of shipment {m['embarque']}." if m["embarque"] else "."))
     if n_series:
         notas += " m = acceptable level; M = rejection level; c = max. samples between m and M."
@@ -782,8 +789,11 @@ def generar_docx(m, ruta):
         e.set(qn("w:color"), C1)
         tb.append(e)
     tcPr.append(tb)
-    texto(caja, "PESTICIDES DECLARATION", 7, bold=True, color=azul)
-    texto(caja, m["pesticidas"], 9.5, bold=True, nuevo=True)
+    if m.get("pesticidas"):
+        texto(caja, "PESTICIDES DECLARATION", 7, bold=True, color=azul)
+        texto(caja, m["pesticidas"], 9.5, bold=True, nuevo=True)
+    else:
+        tcPr.remove(tb)
     der = t.cell(0, 1)
     primero = True
     for par, txt in m["organoleptico"]:
@@ -799,7 +809,7 @@ def generar_docx(m, ruta):
 
     # calidad
     p = texto(doc.add_paragraph(), "Quality ", 9.5, bold=True)
-    r = p.add_run("(average of all lots)")
+    r = p.add_run("(average of all lots)" if len(m["lotes"]) > 1 else "")
     r.font.size = Pt(7.5)
     r.font.color.rgb = gris
     fc = filas_calidad(m)
@@ -831,7 +841,8 @@ def generar_docx(m, ruta):
     mt.alignment = WD_TABLE_ALIGNMENT.CENTER
     bordes(mt)
     fijos = 2 if n_series else 1
-    aw = [0.95, 0.32] if n_series else [0.75]
+    aw = [0.95, 0.32] if n_series else [max(0.75, 0.09 * max((len(str(l["lote"])) for l in m["lotes"]), default=5)
+                                             + 0.15)]
     resto = (ancho - sum(aw)) / max(1, len(enc) - fijos)
     anchos(mt, aw + [resto] * (len(enc) - fijos))
     tam = 7 if len(enc) <= 11 else 6
@@ -862,7 +873,8 @@ def generar_docx(m, ruta):
                     par.paragraph_format.keep_with_next = True
     doc.add_paragraph()
     notas = ("Neg. = negative; ND = not detected; Y+M = combined yeast and mold. "
-             f"Covers all {n_lotes} lot{'s' if n_lotes != 1 else ''} ({_miles(m['cajas'])} cases)"
+             + (f"Covers all {n_lotes} lots ({_miles(m['cajas'])} cases)" if n_lotes != 1 else
+                f"Covers lot {m['lotes'][0]['lote'] if m['lotes'] else ''} ({_miles(m['cajas'])} cases)")
              + (f" of shipment {m['embarque']}." if m["embarque"] else "."))
     if n_series:
         notas += " m = acceptable level; M = rejection level; c = max. samples between m and M."
