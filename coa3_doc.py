@@ -29,6 +29,17 @@ def _fecha(txt):
     return None
 
 
+def sumar_meses(fecha, meses):
+    """07-02-2026 + 24 meses -> 07-02-2028 (mismo día; si no existe, último día del mes)."""
+    import calendar
+    if not fecha:
+        return None
+    m = fecha.month - 1 + int(meses)
+    anio, mes = fecha.year + m // 12, m % 12 + 1
+    dia = min(fecha.day, calendar.monthrange(anio, mes)[1])
+    return fecha.replace(year=anio, month=mes, day=dia)
+
+
 def _fmt_fecha(d):
     return d.strftime("%d-%m-%Y") if d else ""
 
@@ -78,8 +89,7 @@ def agrupar_lotes(filas_pl, producto, vencimientos=None, vida_util_meses=24):
             neto = bruto = 0
         if base not in agg:
             prod = _fecha(f.get("fecha_produccion", ""))
-            venc = _fecha(vencimientos.get(base, "")) or (
-                prod + timedelta(days=round(vida_util_meses * 30.44)) if prod else None)
+            venc = _fecha(vencimientos.get(base, "")) or sumar_meses(prod, vida_util_meses)
             agg[base] = {"lote": base, "cajas": 0, "neto": 0, "bruto": 0,
                          "produccion": prod, "vencimiento": venc,
                          "peso_unidad": f.get("peso_x_unidad", "")}

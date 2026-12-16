@@ -684,8 +684,8 @@ class LotesDialog(tk.Toplevel):
 
     def _ok(self):
         from datetime import timedelta
-        out, errores = [], []
-        peso = self.v_peso.get().strip().replace(",", ".")
+        out, errores, avisos = [], [], []
+        peso = self.v_peso.get().strip()
         for vs in self.filas:
             lote, prod, venc, cajas, neto = (v.get().strip() for v in vs)
             if not lote:
@@ -693,29 +693,46 @@ class LotesDialog(tk.Toplevel):
             fp = D._fecha(prod.replace(".", "-")) if prod else None
             if prod and not fp:
                 errores.append(f"Lote {lote}: fecha de producción '{prod}' no válida (dd-mm-aaaa)")
-            fv = D._fecha(venc.replace(".", "-")) if venc else (
-                fp + timedelta(days=round(self.vida * 30.44)) if fp else None)
-            try:
-                nc = float(cajas.replace(".", "").replace(",", ".")) if cajas else 0
-            except ValueError:
-                nc = 0
+            fv = D._fecha(venc.replace(".", "-")) if venc else D.sumar_meses(fp, self.vida)
+            nc = _numero(cajas)
+            if cajas and nc is None:
                 errores.append(f"Lote {lote}: cajas '{cajas}' no es un número")
-            try:
-                nn = float(neto.replace(",", ".")) if neto else 0
-            except ValueError:
-                nn = 0
-            if not nn and nc and peso:
-                try:
-                    nn = round(nc * float(peso), 2)
-                except ValueError:
-                    pass
+            nn = _numero(neto) or 0
+            pu = _numero(peso)
+            if not nn and nc and pu:
+                nn = round(nc * pu, 2)
+            elif nn and nc and pu and abs(nn - nc * pu) > max(1, 0.01 * nc * pu):
+                avisos.append(f"Lote {lote}: {_fmt(nn)} kg no cuadra con {_fmt(nc)} cajas × {_fmt(pu)} kg "
+                              f"= {_fmt(nc * pu)} kg")
+            nc = nc or 0
             out.append({"lote": lote, "cajas": nc, "neto": nn, "bruto": 0, "produccion": fp, "vencimiento": fv,
                         "peso_unidad": peso})
         if errores:
             messagebox.showwarning("Lotes", "\n".join(errores[:10]), parent=self)
             return
+        if avisos and not messagebox.askyesno(
+                "Lotes", "\n".join(avisos[:10]) + "\n\n¿Guardar igual?", parent=self):
+            return
+        pu = _numero(peso)
+        for l in out:
+            l["peso_unidad"] = _fmt(pu) if pu else ""
         self.resultado = out
         self.destroy()
+
+
+def _numero(txt):
+    """Número escrito a la chilena o a la gringa: '5.000' -> 5000, '1.234,5' -> 1234.5, '2,26' -> 2.26."""
+    txt = (txt or "").strip()
+    if not txt or not re.search(r"\d", txt):
+        return None
+    if re.search(r"[^\d.,\s]", txt):
+        return None
+    from coa_pdf import _parse_pdf_number
+    return _parse_pdf_number(txt)
+
+
+def _fmt(n):
+    return f"{n:,.2f}".rstrip("0").rstrip(".") if n % 1 else f"{int(n):,}"
 
 
 class ExtrasDialog(tk.Toplevel):
