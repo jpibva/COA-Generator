@@ -10,6 +10,8 @@ import os
 import re
 from datetime import datetime, timedelta
 
+T_ENC = 7.5     # encabezados de tabla (lotes, calidad, micro)
+T_CUERPO = 8    # celdas de tabla y fila de especificación
 AZUL = "16324F"
 CLARO = "EEF3F8"
 GRIS = "5B6775"
@@ -476,7 +478,7 @@ def generar_pdf(m, ruta):
     q_rows = [[P("Parameter", size=7.5, bold=True, color=colors.white), P("Limit", size=7.5, bold=True, color=colors.white),
                P("Result", size=7.5, bold=True, color=colors.white, align=TA_RIGHT)]]
     for par, lim, res in fc:
-        q_rows.append([P(par, size=8), P(lim or "—", size=7.5, color=gris), P(res, size=8, align=TA_RIGHT)])
+        q_rows.append([P(par, size=8), P(lim or "—", size=T_CUERPO, color=gris), P(res, size=8, align=TA_RIGHT)])
     if len(q_rows) == 1:
         q_rows.append([P("—", size=8), "", ""])
     largo = any(len(str(l or "")) > 38 for _, l, _ in fc)
@@ -514,14 +516,17 @@ def generar_pdf(m, ruta):
     # ---------- microbiología por lote
     enc, specs, filas, bloques = tabla_micro(m)
     n_series = m["micro_tipo"] == "n_series"
-    tam = 7 if len(enc) <= 11 else 6.2
-    tam_enc = tam if len(enc) <= 11 else 5.6
+    w_par = col_w_previo(m, enc, ancho)
+    tam_enc = _tam_encabezado(enc, w_par, FB)
+    fijas = 2 if m["micro_tipo"] == "n_series" else 1
+    celdas = [x for fila in specs + filas for x in fila[fijas:]]
+    tam = _tam_encabezado([""] + celdas, w_par, F, base=T_CUERPO, minimo=6.5, entero=True)
     data = [[P(x, size=tam_enc, bold=True, color=colors.white, align=1 if i else 0) for i, x in enumerate(enc)]]
     for sr in specs:
-        data.append([P(x, size=tam - 0.4, bold=(i == 0), color=colors.HexColor("#333333"), align=1 if i else 0)
+        data.append([P(x, size=tam, bold=(i == 0), color=colors.HexColor("#333333"), align=1 if i else 0)
                      for i, x in enumerate(sr)])
     for fila in filas:
-        data.append([P(x, size=tam + 0.5, bold=(i == 0), align=1 if i else 0) for i, x in enumerate(fila)])
+        data.append([P(x, size=tam, bold=(i == 0), align=1 if i else 0) for i, x in enumerate(fila)])
     fijos = 2 if n_series else 1
     largo_lote = max((len(str(l["lote"])) for l in m["lotes"]), default=5)
     w_lote = max(0.62, 0.09 * largo_lote + 0.15) * inch
@@ -532,8 +537,8 @@ def generar_pdf(m, ruta):
     estilo = [
         ("BACKGROUND", (0, 0), (-1, 0), azul), ("BACKGROUND", (0, 1), (-1, nrep - 1), claro),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 2),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 2), ("LEFTPADDING", (0, 0), (-1, -1), 3),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 3), ("LINEBELOW", (0, nrep), (-1, -1), 0.35, linea),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 2), ("LEFTPADDING", (0, 0), (-1, -1), 2),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 2), ("LINEBELOW", (0, nrep), (-1, -1), 0.35, linea),
     ]
     for a, b in bloques:
         estilo.append(("NOSPLIT", (0, nrep + a), (-1, nrep + b)))
@@ -576,6 +581,34 @@ def generar_pdf(m, ruta):
     h.append(KeepTogether([bloque]))
     doc.build(h, canvasmaker=NumCanvas)
     return ruta
+
+
+def col_w_previo(m, enc, ancho_pt):
+    """Ancho (pt) de cada columna de parámetro de la tabla micro."""
+    n_series = m["micro_tipo"] == "n_series"
+    if n_series:
+        fijos = (0.95 + 0.32) * 72
+        n_fijas = 2
+    else:
+        largo = max((len(str(l["lote"])) for l in m["lotes"]), default=5)
+        fijos = max(0.62, 0.09 * largo + 0.15) * 72
+        n_fijas = 1
+    return (ancho_pt - fijos) / max(1, len(enc) - n_fijas)
+
+
+def _tam_encabezado(enc, ancho_col, fuente, base=T_ENC, minimo=5.5, desde=1, entero=False):
+    """Tamaño estándar salvo que la palabra más larga no quepa en la columna (solo con muchas columnas)."""
+    try:
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+    except Exception:
+        return base
+    util = ancho_col - 5
+    tam = base
+    for t in enc[desde:]:
+        for w in ([str(t)] if entero else str(t).split()):
+            while tam > minimo and stringWidth(w, fuente, tam) > util:
+                tam -= 0.25
+    return tam
 
 
 def _esc(s):
@@ -834,7 +867,7 @@ def generar_docx(m, ruta):
               align=WD_ALIGN_PARAGRAPH.RIGHT if i == 2 else None)
     for j, (par, lim, res) in enumerate(fc, 1):
         texto(q.cell(j, 0), par, 8)
-        texto(q.cell(j, 1), lim or "—", 7.5, color=gris)
+        texto(q.cell(j, 1), lim or "—", T_CUERPO, color=gris)
         texto(q.cell(j, 2), res, 8, align=WD_ALIGN_PARAGRAPH.RIGHT)
     doc.add_paragraph()
 
@@ -857,18 +890,27 @@ def generar_docx(m, ruta):
                                              + 0.15)]
     resto = (ancho - sum(aw)) / max(1, len(enc) - fijos)
     anchos(mt, aw + [resto] * (len(enc) - fijos))
-    tam = 7 if len(enc) <= 11 else 6
+    tam, tam_enc = T_CUERPO, T_ENC
+    try:
+        _registrar_fuentes()
+        w_par = col_w_previo(m, enc, ancho * 72) - 6
+        tam_enc = _tam_encabezado(enc, w_par, _FUENTE[1])
+        fijas = 2 if n_series else 1
+        celdas = [x for fila in specs + filas for x in fila[fijas:]]
+        tam = _tam_encabezado([""] + celdas, w_par, _FUENTE[0], base=T_CUERPO, minimo=6.5, entero=True)
+    except Exception:
+        pass
     for i, x in enumerate(enc):
         sombrear(mt.cell(0, i), C1)
-        texto(mt.cell(0, i), x, tam, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF),
+        texto(mt.cell(0, i), x, tam_enc, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF),
               align=WD_ALIGN_PARAGRAPH.CENTER if i else None)
     for k, sr in enumerate(specs, 1):
         for i, x in enumerate(sr):
             sombrear(mt.cell(k, i), C2)
-            texto(mt.cell(k, i), x, tam - 0.5, bold=(i == 0), align=WD_ALIGN_PARAGRAPH.CENTER if i else None)
+            texto(mt.cell(k, i), x, tam, bold=(i == 0), align=WD_ALIGN_PARAGRAPH.CENTER if i else None)
     for j, fila in enumerate(filas):
         for i, x in enumerate(fila):
-            texto(mt.cell(nrep + j, i), x, tam + 0.5, bold=(i == 0), align=WD_ALIGN_PARAGRAPH.CENTER if i else None)
+            texto(mt.cell(nrep + j, i), x, tam, bold=(i == 0), align=WD_ALIGN_PARAGRAPH.CENTER if i else None)
     # repetir encabezado + specs en cada hoja; filas que no se parten
     for k, row in enumerate(mt.rows):
         trPr = row._tr.get_or_add_trPr()

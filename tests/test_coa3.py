@@ -68,3 +68,10 @@ def test_excel_ida_y_vuelta(tmp_path):
     assert f[0]["defectos"][0]["limite"] == "1 un"
     assert f[0]["micro"][0]["spec"] == "<100,000 cfu/g"
     assert p[0]["micro"]["hepa"] == "Negative"
+
+
+def test_promedio_redondeado_a_medio():
+    assert S.promedio_limite("A: 10%; B: 3%; C: 5%")[0] == "6%"
+    assert S.promedio_limite("A: 3%; B: 3%; C: 2 %; D: 2%; E: 1%")[0] == "2%"      # 2,2 -> 2
+    assert S.promedio_limite("A: 5%; B: 4%; C: 5%; D: 3%; E: 1%")[0] == "3.5%"    # 3,6 -> 3,5
+    assert S.promedio_limite("A: 5%; B: 5.6%")[0] == "5.5%"                         # 5,3 -> 5,5

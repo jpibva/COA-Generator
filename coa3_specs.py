@@ -9,6 +9,7 @@ Todo vive en la carpeta COA3 junto al programa:
 from __future__ import annotations
 
 import copy
+import math
 import json
 import os
 import re
@@ -662,6 +663,7 @@ def promedio_limite(texto):
         return texto, False
     unidad = "%"
     prom = sum(valores) / len(valores)
+    prom = math.floor(prom * 2 + 0.5) / 2          # al 0,5 más cercano: 5,3 -> 5,5 ; 5,2 -> 5 ; 2,25 -> 2,5
     num = f"{prom:.1f}".rstrip("0").rstrip(".")
     return (f"{num}%" if unidad == "%" else f"{num} un"), True
 
