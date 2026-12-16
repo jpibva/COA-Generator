@@ -562,12 +562,12 @@ def generar_pdf(m, ruta):
     # ---------- firma
     firma = ""
     if m["firma_img"] and os.path.exists(m["firma_img"]):
-        firma = _imagen_rl(Image, m["firma_img"], 1.6 * inch, 0.6 * inch)
+        firma = _imagen_rl(Image, m["firma_img"], 2.3 * inch, 0.95 * inch)
     bloque = Table([[firma, [P("Certified by", size=7, color=gris), P(m["firmante"], size=9.5, bold=True),
                              P(f"{m['cargo']} · {_fmt_fecha(m['fecha_emision'])}", size=8, color=gris)],
                      [P(m["empresa"], size=8, bold=True, align=TA_RIGHT), P(m["direccion"], size=7.5, color=gris,
                                                                            align=TA_RIGHT)]]],
-                   colWidths=[1.8 * inch, ancho * 0.36, ancho - 1.8 * inch - ancho * 0.36])
+                   colWidths=[2.5 * inch, ancho * 0.33, ancho - 2.5 * inch - ancho * 0.33])
     bloque.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), claro), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                                 ("TOPPADDING", (0, 0), (-1, -1), 8), ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
                                 ("LEFTPADDING", (0, 0), (-1, -1), 9), ("RIGHTPADDING", (0, 0), (-1, -1), 9)]))
@@ -896,12 +896,12 @@ def generar_docx(m, ruta):
     # firma
     t = doc.add_table(rows=1, cols=3)
     bordes(t, interior_h=False)
-    anchos(t, [1.8, ancho * 0.36, ancho - 1.8 - ancho * 0.36])
+    anchos(t, [2.5, ancho * 0.33, ancho - 2.5 - ancho * 0.33])
     for c in t.rows[0].cells:
         sombrear(c, C2)
     if m["firma_img"] and os.path.exists(m["firma_img"]):
         try:
-            t.cell(0, 0).paragraphs[0].add_run().add_picture(m["firma_img"], height=Inches(0.55))
+            t.cell(0, 0).paragraphs[0].add_run().add_picture(m["firma_img"], height=Inches(0.9))
         except Exception:
             pass
     texto(t.cell(0, 1), "Certified by", 7, color=gris)

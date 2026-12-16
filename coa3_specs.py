@@ -664,3 +664,36 @@ def promedio_limite(texto):
     prom = sum(valores) / len(valores)
     num = f"{prom:.1f}".rstrip("0").rstrip(".")
     return (f"{num}%" if unidad == "%" else f"{num} un"), True
+
+
+def mejorar_firma(origen, destino, factor=8):
+    """Agranda una firma escaneada de baja resolución y suaviza los bordes (fondo transparente).
+
+    Solo usa Pillow. Pensado para firmas pequeñas (< 800 px de ancho).
+    """
+    from PIL import Image, ImageFilter
+    im = Image.open(origen).convert("RGBA")
+    r, g, b, a = im.split()
+    if a.getextrema() == (255, 255):            # sin transparencia: usar lo oscuro como tinta
+        gris = im.convert("L")
+        a = gris.point(lambda v: 255 - v)
+    caja = a.point(lambda v: 255 if v > 12 else 0).getbbox()
+    if caja:
+        x0, y0, x1, y1 = caja
+        caja = (max(0, x0 - 4), max(0, y0 - 4), min(im.width, x1 + 4), min(im.height, y1 + 4))
+        im, a = im.crop(caja), a.crop(caja)
+    # color de la tinta = promedio de los píxeles bien opacos
+    px = [p for p, al in zip(im.getdata(), a.getdata()) if al > 150] or [(26, 36, 133, 255)]
+    color = tuple(sum(p[i] for p in px) // len(px) for i in range(3))
+    a = a.point(lambda v: int(255 * (v / 255) ** 0.55))                       # levantar trazos tenues
+    a = a.resize((a.width * factor, a.height * factor), Image.BICUBIC)
+    a = a.filter(ImageFilter.GaussianBlur(factor * 0.4))
+
+    def curva(v):
+        t = min(1.0, max(0.0, (v / 255 - 0.40) / 0.22))
+        return int(255 * t * t * (3 - 2 * t))
+    a = a.point(curva)
+    out = Image.new("RGBA", a.size, color + (0,))
+    out.putalpha(a)
+    out.save(destino)
+    return destino

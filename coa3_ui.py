@@ -1041,6 +1041,20 @@ class AjustesDialog(tk.Toplevel):
     def _buscar(self, k, tipo):
         if tipo == "img":
             self._buscar_var(self.v[k])
+            if k == "firma_img" and self.v[k].get():
+                ruta = S.ruta_img(self.v[k].get())
+                try:
+                    from PIL import Image
+                    with Image.open(ruta) as im:
+                        chica = im.width < 800
+                    if chica and messagebox.askyesno(
+                            "Firma", "La imagen es de baja resolución. ¿La mejoro (más nítida, fondo transparente)?",
+                            parent=self):
+                        base = os.path.splitext(ruta)[0] + "_hd.png"
+                        S.mejorar_firma(ruta, base)
+                        self.v[k].set(os.path.relpath(base, S.DIR))
+                except Exception as e:
+                    messagebox.showwarning("Firma", f"No se pudo mejorar la imagen: {e}", parent=self)
         else:
             p = filedialog.askdirectory(parent=self)
             if p:
