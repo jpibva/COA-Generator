@@ -1135,7 +1135,12 @@ class OpcionesDialog(tk.Toplevel):
         fmt = config.get("micro_formats", {}).get(formato_nombre, {})
         pm = prev.get("micro", {})
         self.micro = {}
-        for i, p in enumerate(fmt.get("parametros", []), 1):
+        params = list(fmt.get("parametros", []))
+        claves = {p["clave"] for p in params}
+        for ex in store.parametros_extra(cliente, producto):
+            if ex["clave"] not in claves:
+                params.append({"clave": ex["clave"], "nombre": ex["nombre"]})
+        for i, p in enumerate(params, 1):
             k = clave_std_param(p)
             spec, origen = store.spec_micro(cliente, ficha, k)
             pv = pm.get(p["clave"], {})

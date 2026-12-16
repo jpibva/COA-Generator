@@ -63,6 +63,18 @@ REGLAS_DEFAULT = {
         ["Texture", "Firm, not soft after defrosting."],
     ],
     "vida_util_meses": 24,
+    # Parámetros micro que se agregan al COA según cliente y producto (además del formato micro).
+    # productos: basta que el nombre contenga una de esas palabras; excluir: si contiene alguna, no se agrega.
+    "parametros_extra": [
+        {"cliente": "vlm", "productos": ["strawberr", "raspberr", "blackberr", "blueberr", "berry", "berries",
+                                         "mix", "medley", "blend"],
+         "excluir": [], "clave": "HepA", "nombre": "Hepatitis A", "clave_std": "hepa",
+         "spec": "Negative in 25 g", "resultado": "Negative"},
+        {"cliente": "vlm", "productos": ["strawberr", "raspberr", "blackberr", "blueberr", "berry", "berries",
+                                         "mix", "medley", "blend"],
+         "excluir": [], "clave": "Norovirus", "nombre": "Norovirus", "clave_std": "noro",
+         "spec": "Negative in 25 g", "resultado": "Negative"},
+    ],
 }
 
 AJUSTES_DEFAULT = {
@@ -313,6 +325,21 @@ class Store:
         if sp:
             return sp, "Plantilla (la ficha no lo trae)"
         return "", ""
+
+    def parametros_extra(self, cliente, producto):
+        """Parámetros micro adicionales que aplican a este cliente/producto (ej. virus en berries VLM)."""
+        cli, prod = fold(cliente), fold(producto)
+        out = []
+        for p in self.reglas.get("parametros_extra", []):
+            c = fold(p.get("cliente", ""))
+            if c not in ("", "*") and c not in cli:
+                continue
+            if p.get("productos") and not any(fold(k) in prod for k in p["productos"]):
+                continue
+            if any(fold(k) in prod for k in p.get("excluir", [])):
+                continue
+            out.append(p)
+        return out
 
     def texto_pesticidas(self, cliente, ficha, producto=""):
         cli = fold(cliente)

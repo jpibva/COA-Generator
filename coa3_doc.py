@@ -140,6 +140,18 @@ def construir_modelo(*, store, info, producto, lotes, ficha, formato_nombre, for
         if tipo == "n_series" and p["clave"] in plan:
             col.update(plan[p["clave"]])
         columnas.append(col)
+    micro_resultados = {k: dict(v) for k, v in (micro_resultados or {}).items()}
+    for extra in store.parametros_extra(cliente, producto):
+        if any(c["clave"] == extra["clave"] or c["clave_std"] == extra.get("clave_std") for c in columnas):
+            continue
+        spec, origen = store.spec_micro(cliente, ficha, extra.get("clave_std", ""))
+        columnas.append({"clave": extra["clave"], "nombre": extra["nombre"], "clave_std": extra.get("clave_std", ""),
+                         "spec": spec or extra.get("spec", ""), "origen": origen or "Regla: parámetros extra",
+                         "n_series": False})
+        for l in lotes:
+            r = micro_resultados.setdefault(l["lote"], {})
+            if not str(r.get(extra["clave"], "")).strip():
+                r[extra["clave"]] = extra.get("resultado", "")
     fecha_emision = fecha_emision or datetime.now()
     prods = [l["produccion"] for l in lotes if l["produccion"]]
     vencs = [l["vencimiento"] for l in lotes if l["vencimiento"]]
