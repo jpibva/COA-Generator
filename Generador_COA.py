@@ -320,6 +320,12 @@ class COAGeneratorApp:
         if img_cfg: kw_cfg.update({"image": img_cfg, "compound": tk.LEFT})
 
         self.notebook.add(self.tab_gen, **kw_gen)
+        try:
+            from coa3_ui import TabCOANuevo
+            self.tab_coa3 = TabCOANuevo(self.notebook, root)
+            self.notebook.add(self.tab_coa3, text="  COA nuevo (beta)  ")
+        except Exception:
+            logging.error("No se pudo cargar la pestaña COA nuevo", exc_info=True)
         self.notebook.add(self.tab_config, **kw_cfg)
         
         # 3. Botón Acerca de (con estilo Burbuja Frutiger Aero)

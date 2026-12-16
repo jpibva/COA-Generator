@@ -1,0 +1,430 @@
+"""COA nuevo — base de fichas técnicas, asignación producto→ficha y reglas.
+
+Todo vive en la carpeta COA3 junto al programa:
+  specs_db.json        fichas técnicas leídas de los PDF (+ specs de las plantillas antiguas)
+  mapeo_productos.json producto del PL -> código de ficha (se elige una sola vez)
+  reglas.json          prioridad de specs, excepciones, planes de muestreo, textos
+  ajustes.json         firma, logos, dirección, carpeta de fichas
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import unicodedata
+from datetime import datetime
+
+from coa_storage import APP_DIR
+
+DIR = os.path.join(APP_DIR, "COA3")
+IMG_DIR = os.path.join(DIR, "imagenes")
+F_SPECS = os.path.join(DIR, "specs_db.json")
+F_MAPEO = os.path.join(DIR, "mapeo_productos.json")
+F_REGLAS = os.path.join(DIR, "reglas.json")
+F_AJUSTES = os.path.join(DIR, "ajustes.json")
+
+PEST_MRL = "Chemical pesticide residues comply with the MRLs of the destination market."
+PEST_FREE = "Product free from chemical residues."
+
+REGLAS_DEFAULT = {
+    # De dónde sale la especificación micro cuando la ficha y la plantilla antigua difieren:
+    #   "ficha"        -> manda la ficha técnica vigente (documento controlado). Recomendado.
+    #   "plantilla"    -> manda la plantilla antigua del cliente.
+    #   "mas_estricta" -> la más exigente de las dos.
+    "prioridad_micro": "ficha",
+    # Excepciones puntuales. cliente: palabra contenida en el nombre del cliente ("*" = todos)
+    # ficha: código de ficha o "*"; parametro: clave estándar (tpc, coliforms, ecoli, yeast, mold, ...)
+    "excepciones": [
+        {"cliente": "woolworths", "ficha": "*", "parametro": "ecoli", "spec": "<10 cfu/g",
+         "nota": "El laboratorio informa <10 (decisión QA 16-12-2026)"},
+    ],
+    # Planes de muestreo por formato micro (parámetros n1-n5)
+    "planes_muestreo": {
+        "VLM Great Value": {
+            "TPC": {"m": "≤10,000", "M": ">100,000", "c": "3"},
+            "Coliforms": {"m": "≤100", "M": ">1,000", "c": "2"},
+            "Ecoli": {"m": "≤10", "M": ">10", "c": "0"},
+            "Mold": {"m": "≤1,000", "M": ">10,000", "c": "2"},
+            "Yeast": {"m": "≤1,000", "M": ">10,000", "c": "2"},
+            "Listeria": {"m": "ND/125 g", "M": "Positive/125 g", "c": "n=5, c=0"},
+            "Salmonella": {"m": "ND/750 g", "M": "Positive/750 g", "c": "n=30, c=0"},
+        }
+    },
+    # Declaración de pesticidas: orgánicos y clientes listados -> "free"; resto -> MRL
+    "pesticidas_free_clientes": ["livemore"],
+    "texto_pesticidas_mrl": PEST_MRL,
+    "texto_pesticidas_free": PEST_FREE,
+    "organoleptico": [
+        ["Colour", "Typical of mature fruit."],
+        ["Flavour and aroma", "Good flavour and aroma, typical of the fruit."],
+        ["Texture", "Firm, not soft after defrosting."],
+    ],
+    "vida_util_meses": 24,
+}
+
+AJUSTES_DEFAULT = {
+    "firmante": "Víctor Jiménez Riquelme",
+    "cargo": "FS&QA Manager",
+    "firma_img": "",
+    "logo_img": "",
+    # Logo por cliente: si el nombre del cliente contiene la palabra, se usa ese logo
+    "logos_cliente": [{"cliente": "inabata", "logo": ""}],
+    "empresa": "Valle Frío SpA",
+    "direccion": "San Manuel, Parcela 2, Guaico Centro, Romeral, Curicó – Chile",
+    "carpeta_fichas": r"G:\Mi unidad\3. Proyectos\COAS SPECS",
+    "carpeta_salida": "",
+    "formato_word": True,
+    "formato_pdf": True,
+}
+
+# Cliente -> carpetas de fichas donde buscar primero (sugerencias)
+CLIENTE_MARCAS = {
+    "camerican": ["amazon", "happy belly", "estandar"],
+    "woodland": ["wakefern", "bowl", "whole some pantry", "wholesome", "nature", "food lion", "hannaford"],
+    "vlm": ["great value", "james farms", "sysco", "lidl"],
+    "woolworths": ["woolworths"],
+    "trader": ["trader joe"],
+    "kobe": ["kobe bussan"],
+    "livemore": ["livemore", "amazon cups"],
+    "inabata": ["estandar"],
+}
+MARCAS_EN_PRODUCTO = ["great value", "happy belly", "amazon", "bowl", "basket", "wholesome", "trader joe",
+                      "lidl", "sysco", "james farm", "hannaford", "food lion", "taeq", "qualita", "seiyu",
+                      "preserved harvest", "livemore", "nature"]
+
+PREFIJO_FRUTA = [
+    ("strawberr", "FT"), ("blueberr", "AR"), ("raspberr", "FB"), ("blackberr", "MR"), ("cherr", "CR"),
+    ("mango", "MG"), ("pineapple", "PI"), ("peach", "DR"), ("banana", "BN"), ("avocado", "AV"),
+    ("dragon", "DF"), ("pitaya", "DF"), ("aril", "GR"), ("pomegran", "GR"), ("grape", "UV"),
+    ("kiwi", "KWS"), ("melon", "ML"), ("papaya", "PA"), ("boysen", "BO"), ("cranberr", "CRA"),
+]
+PALABRAS_MEZCLA = ["mix", "medley", "blend", "smoothie", "triple", "salad", "explosion", "tango", "fiesta"]
+
+
+def ruta_img(p):
+    """Rutas de imágenes guardadas relativas a la carpeta COA3 (portables entre PCs)."""
+    if not p:
+        return ""
+    return p if os.path.isabs(p) else os.path.join(DIR, p)
+
+
+def fold(s):
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", s.lower()).strip()
+
+
+def clave_producto(producto):
+    return re.sub(r"[^a-z0-9]+", " ", fold(producto)).strip()
+
+
+def _leer(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return copy.deepcopy(default)
+
+
+def _guardar(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+class Store:
+    """Acceso a la base de fichas, mapeos, reglas y ajustes."""
+
+    def __init__(self):
+        self.recargar()
+
+    def recargar(self):
+        db = _leer(F_SPECS, {"fichas": [], "plantillas": [], "actualizado": ""})
+        self.fichas = {f["codigo"]: f for f in db.get("fichas", []) if f.get("codigo")}
+        self.plantillas = db.get("plantillas", [])
+        self.actualizado = db.get("actualizado", "")
+        self.mapeo = _leer(F_MAPEO, {})
+        reglas = _leer(F_REGLAS, REGLAS_DEFAULT)
+        for k, v in REGLAS_DEFAULT.items():
+            reglas.setdefault(k, copy.deepcopy(v))
+        self.reglas = reglas
+        aj = _leer(F_AJUSTES, AJUSTES_DEFAULT)
+        for k, v in AJUSTES_DEFAULT.items():
+            aj.setdefault(k, copy.deepcopy(v))
+        self.ajustes = aj
+
+    # ---------------------------------------------------------------- guardar
+    def guardar_db(self):
+        _guardar(F_SPECS, {"fichas": sorted(self.fichas.values(), key=lambda f: f["codigo"]),
+                           "plantillas": self.plantillas,
+                           "actualizado": self.actualizado})
+
+    def guardar_mapeo(self):
+        _guardar(F_MAPEO, self.mapeo)
+
+    def guardar_reglas(self):
+        _guardar(F_REGLAS, self.reglas)
+
+    def guardar_ajustes(self):
+        _guardar(F_AJUSTES, self.ajustes)
+
+    # ---------------------------------------------------------------- mapeo
+    def ficha_de(self, producto):
+        cod = self.mapeo.get(clave_producto(producto))
+        return self.fichas.get(cod) if cod else None
+
+    def asignar(self, producto, codigo):
+        self.mapeo[clave_producto(producto)] = codigo
+        self.guardar_mapeo()
+
+    def quitar(self, producto_clave):
+        self.mapeo.pop(producto_clave, None)
+        self.guardar_mapeo()
+
+    # ---------------------------------------------------------------- sugerencias
+    def sugerir(self, cliente, producto, limite=40):
+        """Fichas ordenadas de más a menos probable para un producto del PL."""
+        cli, prod = fold(cliente), fold(producto)
+        organico = bool(re.search(r"\borg(anic|\.)", prod))
+        marcas_cli = next((v for k, v in CLIENTE_MARCAS.items() if k in cli), [])
+        marcas_prod = [m for m in MARCAS_EN_PRODUCTO if m in prod]
+        prefijos = [p for k, p in PREFIJO_FRUTA if k in prod]
+        es_mezcla = any(w in prod for w in PALABRAS_MEZCLA) or len(set(prefijos)) > 1
+        tok_prod = set(re.findall(r"[a-z]{3,}", prod))
+        envase = set(re.findall(r"(\d+(?:[.,]\d+)?)\s*(?:x\s*)?(\d+(?:[.,]\d+)?)?\s*(oz|kg|lb|g)\b", prod))
+        out = []
+        for f in self.fichas.values():
+            nombre = fold(f.get("producto", "") + " " + os.path.basename(f.get("archivo", "")))
+            carpeta = fold(f.get("archivo", ""))
+            s = 0.0
+            if marcas_prod and any(m in carpeta or m in nombre for m in marcas_prod):
+                s += 8
+            if marcas_cli and any(m in carpeta for m in marcas_cli):
+                s += 5
+            cod = f["codigo"]
+            if es_mezcla:
+                if cod.startswith(("MB", "MF")):
+                    s += 4
+            elif prefijos and any(cod.startswith(p) and not (p == "CR" and cod.startswith("CRA")) for p in prefijos):
+                s += 6
+            elif prefijos:
+                s -= 6
+            s += 3 if bool(f.get("organico")) == organico else -4
+            comunes = tok_prod & set(re.findall(r"[a-z]{3,}", nombre))
+            s += 0.7 * len(comunes)
+            if ("slice" in prod) != ("slice" in nombre):
+                s -= 2
+            for n1, n2, u in envase:
+                if re.search(rf"{re.escape(n1)}\s*(x\s*)?{re.escape(n2) if n2 else ''}\s*{u}", nombre):
+                    s += 3
+            if any(w in nombre for w in ("pulp", "juice", "jugo", "imperfect", "dirty", "grade b")):
+                s -= 3
+            out.append((s, f))
+        out.sort(key=lambda x: (-x[0], x[1]["codigo"]))
+        return [f for _, f in out[:limite]]
+
+    # ---------------------------------------------------------------- reglas
+    def _plantilla_de(self, cliente, ficha):
+        """Plantilla antigua más parecida (mismo cliente, misma fruta, orgánico igual)."""
+        cli = fold(cliente)
+        cand = [p for p in self.plantillas if fold(p["cliente"]).split()[0] in cli]
+        if not cand:
+            return None
+        cod = ficha["codigo"] if ficha else ""
+        org = bool(ficha.get("organico")) if ficha else False
+
+        def puntaje(p):
+            s = 2 if bool(p.get("organico")) == org else 0
+            pre = next((pp for k, pp in PREFIJO_FRUTA if k in fold(p["producto"])), "MB")
+            if cod.startswith(pre):
+                s += 3
+            return s
+        cand.sort(key=puntaje, reverse=True)
+        return cand[0]
+
+    def spec_micro(self, cliente, ficha, clave_std):
+        """Devuelve (spec, origen) para un parámetro micro según las reglas."""
+        from coa_fichas import NOMBRES_MICRO  # noqa: F401  (solo para documentar claves)
+        cli = fold(cliente)
+        cod = ficha["codigo"] if ficha else ""
+        for exc in self.reglas.get("excepciones", []):
+            c_ok = exc.get("cliente", "*") in ("*", "") or fold(exc["cliente"]) in cli
+            f_ok = exc.get("ficha", "*") in ("*", "", cod)
+            if c_ok and f_ok and exc.get("parametro") == clave_std:
+                return exc.get("spec", ""), "Excepción: " + exc.get("nota", "")
+        sf = spec_en_ficha(ficha, clave_std)
+        pl = self._plantilla_de(cliente, ficha)
+        sp = (pl or {}).get("micro", {}).get(clave_std, "")
+        prio = self.reglas.get("prioridad_micro", "ficha")
+        if prio == "plantilla" and sp:
+            return sp, "Plantilla"
+        if prio == "mas_estricta" and sf and sp:
+            a, b = _valor(sf), _valor(sp)
+            if a is not None and b is not None:
+                return (sf, "Ficha (más estricta)") if a <= b else (sp, "Plantilla (más estricta)")
+        if sf:
+            return sf, "Ficha " + cod
+        if sp:
+            return sp, "Plantilla (la ficha no lo trae)"
+        return "", ""
+
+    def texto_pesticidas(self, cliente, ficha, producto=""):
+        cli = fold(cliente)
+        org = bool(ficha and ficha.get("organico")) or bool(re.search(r"\borganic\b", fold(producto)))
+        if org or any(fold(c) in cli for c in self.reglas.get("pesticidas_free_clientes", [])):
+            return self.reglas.get("texto_pesticidas_free", PEST_FREE)
+        return self.reglas.get("texto_pesticidas_mrl", PEST_MRL)
+
+    def logo_para(self, cliente):
+        cli = fold(cliente)
+        for item in self.ajustes.get("logos_cliente", []):
+            if item.get("cliente") and fold(item["cliente"]) in cli and item.get("logo"):
+                return ruta_img(item["logo"])
+        return ruta_img(self.ajustes.get("logo_img", ""))
+
+    # ---------------------------------------------------------------- actualizar fichas
+    def actualizar_desde_carpeta(self, carpeta, progreso=None, cancelar=None):
+        """Lee los PDF vigentes de la carpeta (ignora obsoletos/word/proveedores)."""
+        from pathlib import Path
+
+        from coa_fichas import CODIGO, leer_ficha
+        excl = re.compile(r"obsolet|inactiv|pendiente|[\\/]word|en word|nutri|etiqueta|anexo|auditor|respaldo|"
+                          r"proveedor|referencia|embalaje|aib|instructivo|flowchat|cuaderno|peruano", re.I)
+        raiz = Path(carpeta)
+        rutas = [p for p in raiz.rglob("*.pdf")
+                 if not p.name.startswith("~$") and not excl.search(str(p.relative_to(raiz)))
+                 and CODIGO.search(p.name)]
+        nuevas = {}
+        for i, p in enumerate(rutas, 1):
+            if cancelar and cancelar():
+                break
+            if progreso:
+                progreso(i, len(rutas), p.name)
+            f = leer_ficha(p, raiz)
+            if f.get("codigo") and not f.get("error"):
+                completar_ficha(f, p)
+                nuevas[f["codigo"]] = f
+        self.fichas.update(nuevas)
+        self.actualizado = datetime.now().strftime("%d-%m-%Y %H:%M")
+        self.guardar_db()
+        return len(nuevas)
+
+
+# ---------------------------------------------------------------- utilidades de fichas
+ORGANO = re.compile(r"^(appearance|texture|flavou?r|aroma|colou?r description|taste|odou?r)", re.I)
+
+
+def completar_ficha(f, ruta=None):
+    if not f.get("producto") and ruta is not None:
+        nombre = re.sub(r"^[0-9a-f]{8}-", "", os.path.splitext(os.path.basename(str(ruta)))[0])
+        nombre = re.sub(r"^[A-Z]{2,3}\d{4}[_\s-]*", "", nombre).replace("_", " ")
+        f["producto"] = re.sub(r"\s+", " ", nombre).strip()
+    f["defectos"] = [d for d in f.get("defectos", []) if not ORGANO.match(d.get("parametro_original", ""))]
+    return f
+
+
+def spec_en_ficha(ficha, clave_std):
+    if not ficha:
+        return ""
+    specs = {m.get("clave"): m.get("spec", "") for m in ficha.get("micro", []) if m.get("clave")}
+    if clave_std in specs:
+        return specs[clave_std]
+    if clave_std in ("yeast", "mold") and "yeast_mold" in specs:
+        return specs["yeast_mold"]
+    if clave_std == "yeast_mold":
+        return specs.get("yeast") or specs.get("mold") or ""
+    if clave_std == "listeria":
+        return specs.get("listeria_mono", "")
+    if clave_std == "listeria_mono":
+        return specs.get("listeria", "")
+    if clave_std in ("noro_gi", "noro_gii"):
+        return specs.get("noro", "")
+    return ""
+
+
+def _valor(spec):
+    t = (spec or "").replace(" ", "")
+    m = re.search(r"(\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d+)?)", t)
+    if not m:
+        return None
+    n = m.group(1)
+    if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", n):
+        return float(re.sub(r"[.,]", "", n))
+    return float(n.replace(",", "."))
+
+
+CLAVE_FORMATO = {  # clave del formato micro del programa -> clave estándar
+    "TPC": "tpc", "Coliforms": "coliforms", "Ecoli": "ecoli", "Yeast": "yeast", "Mold": "mold",
+    "YeastMold": "yeast_mold", "Staph": "saureus", "Salmonella": "salmonella", "Listeria": "listeria",
+    "HepA": "hepa", "Norovirus": "noro", "NorovirusGI": "noro_gi", "NorovirusGII": "noro_gii",
+    "STEC": "stec", "EcoliO157": "ecoli_o157",
+}
+
+
+def clave_std_param(param):
+    """Clave estándar de un parámetro de formato micro del programa."""
+    if param.get("clave") in CLAVE_FORMATO:
+        k = CLAVE_FORMATO[param["clave"]]
+        if k == "listeria" and "monocyt" in fold(param.get("nombre", "")):
+            return "listeria_mono"
+        return k
+    from coa_fichas import NOMBRES_MICRO, canon
+    return canon(param.get("nombre", ""), NOMBRES_MICRO)[0] or fold(param.get("clave", ""))
+
+
+def defectos_para_coa(ficha):
+    """Lista [{parametro, limite}] agrupando por parámetro estándar (mezclas: 'Fruta: límite; ...')."""
+    if not ficha:
+        return []
+    orden, grupos = [], {}
+    frutas = {(d.get("fruta") or "").strip().lower() for d in ficha.get("defectos", []) if d.get("fruta")}
+    una_fruta = len(frutas) <= 1
+    for d in ficha.get("defectos", []):
+        clave = d.get("clave") or ""
+        if clave in ("caliber",):
+            continue
+        nombre = d.get("parametro") or d.get("parametro_original")
+        k = clave or nombre
+        lim = re.sub(r"\s+", " ", d.get("limite", "")).strip()
+        lim = re.sub(r"\s*/\s*Ningun[oa]\b", "", lim, flags=re.I)
+        if not lim or re.fullmatch(r"n\.?\s*a\.?", lim, re.I):
+            continue
+        if k not in grupos:
+            grupos[k] = {"parametro": nombre, "partes": []}
+            orden.append(k)
+        fruta = "" if una_fruta else (d.get("fruta") or "").strip()
+        det = (d.get("detalle") or "").strip()
+        if fruta:
+            txt = f"{fruta.title()}: {lim}"
+        elif det and clave == "stem" and len(grupos[k]["partes"]) >= 0 and len(det) < 70:
+            txt = f"{lim} ({_corto(det)})"
+        else:
+            txt = lim
+        if txt not in grupos[k]["partes"]:
+            grupos[k]["partes"].append(txt)
+    return [{"parametro": grupos[k]["parametro"], "limite": "; ".join(grupos[k]["partes"])} for k in orden]
+
+
+def _corto(det):
+    det = det.split(" / ")[0]
+    return re.sub(r"\s+", " ", det).strip().rstrip(".")
+
+
+def plantillas_desde_carpeta(carpeta):
+    """Specs micro de las plantillas .docx antiguas (respaldo cuando la ficha no trae un parámetro)."""
+    from pathlib import Path
+
+    from coa_fichas import NOMBRES_MICRO, canon
+    from coa_importar_plantillas import importar
+    pls, _ = importar(Path(carpeta))
+    out = []
+    for p in pls:
+        micro = {}
+        for m in p.micro:
+            clave = canon(m["parametro"], NOMBRES_MICRO)[0]
+            if clave and m.get("spec"):
+                micro.setdefault(clave, m["spec"])
+        out.append({"cliente": p.cliente, "producto": p.producto, "organico": p.organico, "micro": micro})
+    return out
