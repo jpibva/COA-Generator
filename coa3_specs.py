@@ -74,7 +74,10 @@ AJUSTES_DEFAULT = {
     "empresa": "Valle Frío SpA",
     "direccion": "San Manuel, Parcela 2, Guaico Centro, Romeral, Curicó – Chile",
     "carpeta_fichas": r"G:\Mi unidad\3. Proyectos\COAS SPECS",
-    "carpeta_salida": "",
+    "carpeta_salida": r"G:\Mi unidad\1. CoAs\1. EXPORTACIÓN",
+    "carpeta_por_cliente": {},
+    "color_principal": "16324F",
+    "color_suave": "EEF3F8",
     "formato_word": True,
     "formato_pdf": True,
 }
@@ -612,3 +615,52 @@ def _orden(v):
         return float(v)
     except (TypeError, ValueError):
         return 9999
+
+
+# ---------------------------------------------------------------- mezclas: límite promedio
+_NUM_UNIDAD = re.compile(r"(\d+(?:[.,]\d+)?)\s*(%|un(?:its?|idades?)?\b|units?\b|pcs?\b)?", re.I)
+
+
+def _norm_unidad(u):
+    u = (u or "").lower()
+    if u == "%":
+        return "%"
+    if u.startswith(("un", "pc")):
+        return "un"
+    return u
+
+
+def promedio_limite(texto):
+    """'Mangos: 10%; Strawberries: 3%; Cherries: 5%' -> ('6%', True).
+
+    Promedia los límites de cada ingrediente cuando todos usan la misma unidad (%, unidades) y
+    no traen fracciones de pulgada. Los 'N.A.' no cuentan. Si todos dicen 'None' -> 'None'.
+    Devuelve (texto, se_promedio).
+    """
+    if not texto or ";" not in texto:
+        return texto, False
+    partes = [p.split(":", 1)[1].strip() if ":" in p else p.strip() for p in texto.split(";")]
+    partes = [p for p in partes if p and not re.fullmatch(r"n\.?\s*a\.?", p, re.I)]
+    if not partes:
+        return texto, False
+    if all(re.fullmatch(r"(none|ninguno)", p, re.I) for p in partes):
+        return "None", True
+    valores, unidades = [], set()
+    for p in partes:
+        if re.search(r"\d\s*/\s*\d", p):          # 1/16", 2 pits/30 lb, etc.: no se promedia
+            return texto, False
+        if re.fullmatch(r"none|ninguno", p, re.I):
+            valores.append(0.0)
+            continue
+        nums = _NUM_UNIDAD.findall(p)
+        if len(nums) != 1:
+            return texto, False
+        n, u = nums[0]
+        valores.append(float(n.replace(",", ".")))
+        unidades.add(_norm_unidad(u) or "%")
+    if unidades != {"%"}:      # solo porcentajes: '1 unit per bag' no se promedia
+        return texto, False
+    unidad = "%"
+    prom = sum(valores) / len(valores)
+    num = f"{prom:.1f}".rstrip("0").rstrip(".")
+    return (f"{num}%" if unidad == "%" else f"{num} un"), True

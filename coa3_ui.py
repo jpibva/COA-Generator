@@ -50,32 +50,29 @@ class TabCOANuevo(ttk.Frame):
         self.root = root
         self.store = S.Store()
         self.pl_path = ""
-        self.data = None
-        self.productos = []          # nombres de producto en orden del PL
+        self.productos = []          # nombres de producto en orden
         self.lotes = {}              # producto -> lista de lotes agrupados
         self.formatos = {}           # producto -> nombre de formato micro
-        self.calidad = {}            # producto -> {"filas": [...], "brix": {}, "ph": {}}
+        self.calidad = {}            # producto -> {"filas": [...], "brix": {}, "ph": {}, "nota_mix": bool}
         self.micro = {}              # producto -> {lote: {clave: valor}}
+        self.extras = []             # [(etiqueta, valor)] campos adicionales del embarque
         self.vars_emb = {}
+        instalar_copiar_pegar(root)
         self._build()
 
     # ------------------------------------------------------------ UI
     def _build(self):
         top = ttk.Frame(self)
         top.pack(fill=tk.X, padx=12, pady=(10, 4))
-        ttk.Button(top, text="📄 Cargar packing list…", command=self.cargar_pl).pack(side=tk.LEFT)
+        ttk.Button(top, text="📄 Cargar PL…", command=self.cargar_pl).pack(side=tk.LEFT)
+        ttk.Button(top, text="✍ COA manual (sin PL)", command=self.nuevo_manual).pack(side=tk.LEFT, padx=4)
         self.lbl_pl = ttk.Label(top, text="Sin PL cargado", foreground="gray")
-        self.lbl_pl.pack(side=tk.LEFT, padx=10)
-        ttk.Button(top, text="⚙ Ajustes (firma, logos)", command=self.abrir_ajustes).pack(side=tk.RIGHT)
+        self.lbl_pl.pack(side=tk.LEFT, padx=8)
+        ttk.Button(top, text="⚙ Ajustes", command=self.abrir_ajustes).pack(side=tk.RIGHT)
         ttk.Button(top, text="📐 Reglas", command=self.abrir_reglas).pack(side=tk.RIGHT, padx=4)
-        ttk.Button(top, text="📚 Fichas técnicas", command=self.abrir_fichas).pack(side=tk.RIGHT)
+        ttk.Button(top, text="📚 Fichas", command=self.abrir_fichas).pack(side=tk.RIGHT)
 
-        aviso = ttk.Label(self, foreground="#16324F",
-                          text="Versión beta: arma el COA desde cero con los datos de la ficha técnica. "
-                               "No usa plantillas .docx ni reemplaza el flujo actual.")
-        aviso.pack(fill=tk.X, padx=12)
-
-        emb = ttk.LabelFrame(self, text=" Datos del embarque (desde el PL; puedes corregirlos) ")
+        emb = ttk.LabelFrame(self, text=" Datos del embarque (los campos vacíos no se imprimen) ")
         emb.pack(fill=tk.X, padx=12, pady=8)
         for i, (k, etq) in enumerate(CAMPOS_EMBARQUE):
             ttk.Label(emb, text=etq).grid(row=i // 3, column=(i % 3) * 2, sticky=tk.E, padx=(8, 3), pady=3)
@@ -86,16 +83,20 @@ class TabCOANuevo(ttk.Frame):
         ttk.Label(emb, text="Fecha emisión").grid(row=n // 3, column=(n % 3) * 2, sticky=tk.E, padx=(8, 3))
         self.var_fecha = tk.StringVar(value=datetime.now().strftime("%d-%m-%Y"))
         ttk.Entry(emb, textvariable=self.var_fecha, width=22).grid(row=n // 3, column=(n % 3) * 2 + 1, sticky=tk.W)
+        self.btn_extras = ttk.Button(emb, text="+ Extras (0)", command=self.editar_extras)
+        self.btn_extras.grid(row=n // 3, column=((n + 1) % 3) * 2 + 1, sticky=tk.W, pady=3)
 
         prod = ttk.LabelFrame(self, text=" Productos ")
         prod.pack(fill=tk.BOTH, expand=True, padx=12, pady=4)
         acc = ttk.Frame(prod)
         acc.pack(fill=tk.X, padx=6, pady=(6, 0))
-        ttk.Button(acc, text="📚 Elegir ficha…", command=self.elegir_ficha).pack(side=tk.LEFT)
-        ttk.Button(acc, text="📝 Calidad…", command=self.abrir_calidad).pack(side=tk.LEFT, padx=4)
-        ttk.Button(acc, text="🔬 Formato micro…", command=self.elegir_formato).pack(side=tk.LEFT)
-        ttk.Button(acc, text="🧫 Microbiología (todos los productos)…", command=self.abrir_micro).pack(side=tk.LEFT,
-                                                                                                    padx=4)
+        ttk.Button(acc, text="📚 Ficha…", command=self.elegir_ficha).pack(side=tk.LEFT)
+        ttk.Button(acc, text="🗂 Lotes…", command=self.editar_lotes).pack(side=tk.LEFT, padx=3)
+        ttk.Button(acc, text="📝 Calidad…", command=self.abrir_calidad).pack(side=tk.LEFT)
+        ttk.Button(acc, text="🔬 Formato…", command=self.elegir_formato).pack(side=tk.LEFT, padx=3)
+        ttk.Button(acc, text="🧫 Microbiología…", command=self.abrir_micro).pack(side=tk.LEFT)
+        ttk.Button(acc, text="➕ Producto", command=self.agregar_producto).pack(side=tk.LEFT, padx=(12, 3))
+        ttk.Button(acc, text="🗑", width=3, command=self.quitar_producto).pack(side=tk.LEFT)
         cols = ("producto", "lotes", "cajas", "ficha", "formato", "calidad", "micro")
         cuerpo = ttk.Frame(prod)
         cuerpo.pack(fill=tk.BOTH, expand=True)
@@ -120,20 +121,25 @@ class TabCOANuevo(ttk.Frame):
         ttk.Checkbutton(bot, text="Word (.docx)", variable=self.var_docx).pack(side=tk.LEFT, padx=8)
         self.lbl_estado = ttk.Label(bot, text="", foreground="gray")
         self.lbl_estado.pack(side=tk.LEFT, padx=12)
-        ttk.Button(bot, text="✅ Generar COA(s)", command=self.generar).pack(side=tk.RIGHT)
+        ttk.Button(bot, text="✅ Generar COA(s)…", command=self.generar).pack(side=tk.RIGHT)
         if getattr(self.store, "aviso_excel", ""):
             self.lbl_estado.configure(text=self.store.aviso_excel, foreground="#B45309")
         if not self.store.fichas:
             self.lbl_estado.configure(
-                text="No hay fichas cargadas: usa 📚 Fichas técnicas → Actualizar desde carpeta.", foreground="#B45309")
+                text="No hay fichas cargadas: usa 📚 Fichas → Agregar fichas desde carpeta.", foreground="#B45309")
 
-    # ------------------------------------------------------------ PL
+    # ------------------------------------------------------------ PL / manual
     def cargar_pl(self):
         ini = config.get("pdf_folder") or os.path.expanduser("~")
         path = filedialog.askopenfilename(parent=self, title="Packing list (PDF)", initialdir=ini,
                                           filetypes=[("PDF", "*.pdf")])
         if path:
             self.cargar_pl_ruta(path)
+
+    def _limpiar(self):
+        self.productos, self.lotes, self.formatos = [], {}, {}
+        self.calidad, self.micro, self.extras = {}, {}, []
+        self._extras_btn()
 
     def cargar_pl_ruta(self, path):
         try:
@@ -144,17 +150,18 @@ class TabCOANuevo(ttk.Frame):
         if not data.get("products"):
             messagebox.showwarning("PL", "No encontré lotes en este PL.", parent=self)
             return
-        self.pl_path, self.data = path, data
+        self._limpiar()
+        self.pl_path = path
         info = data["general_info"]
         for k, v in self.vars_emb.items():
-            v.set(info.get(k, "") if k != "embarque" or info.get(k) != "SIN_EMBARQUE" else "")
+            val = info.get(k, "")
+            v.set("" if val == "SIN_EMBARQUE" else val)
         venc = D.vencimientos_pl(path)
         vida = int(self.store.reglas.get("vida_util_meses", 24))
         self.productos = list(dict.fromkeys(p["producto"] for p in data["products"]))
         self.lotes = {p: D.agrupar_lotes(data["products"], p, venc, vida) for p in self.productos}
         cliente = info.get("cliente", "")
         self.formatos = {p: _detect_micro_format(cliente, p) for p in self.productos}
-        self.calidad, self.micro = {}, {}
         self.lbl_pl.configure(text=os.path.basename(path), foreground="black")
         self._refrescar()
         faltan = [p for p in self.productos if not self.store.ficha_de(p)]
@@ -165,16 +172,74 @@ class TabCOANuevo(ttk.Frame):
                 self.tree.selection_set(self.tree.get_children()[0])
                 self.after(150, self.elegir_ficha)
 
+    def nuevo_manual(self):
+        if self.productos and not messagebox.askyesno(
+                "COA manual", "Se borrarán los datos cargados en esta pestaña. ¿Continuar?", parent=self):
+            return
+        self._limpiar()
+        self.pl_path = ""
+        for v in self.vars_emb.values():
+            v.set("")
+        self.lbl_pl.configure(text="Modo manual: escribe los datos y agrega el producto", foreground="#16324F")
+        self._refrescar()
+        self.agregar_producto()
+
+    def agregar_producto(self):
+        nombre = simple_input(self, "Producto", "Nombre del producto (tal como irá en el COA):")
+        if not nombre:
+            return
+        nombre = nombre.strip().upper()
+        if nombre in self.productos:
+            messagebox.showinfo("Producto", "Ese producto ya está en la lista.", parent=self)
+            return
+        self.productos.append(nombre)
+        self.lotes[nombre] = []
+        self.formatos[nombre] = _detect_micro_format(self._cliente(), nombre)
+        self._refrescar()
+        self.tree.selection_set(str(len(self.productos) - 1))
+        self.editar_lotes()
+        if not self.store.ficha_de(nombre):
+            self.elegir_ficha()
+
+    def quitar_producto(self):
+        p = self._producto_sel()
+        if p and messagebox.askyesno("Quitar", f"¿Quitar '{p}' de esta pestaña?", parent=self):
+            self.productos.remove(p)
+            for d in (self.lotes, self.formatos, self.calidad, self.micro):
+                d.pop(p, None)
+            self.tree.selection_remove(self.tree.selection())
+            self._refrescar()
+
+    def editar_lotes(self):
+        p = self._producto_sel()
+        if not p:
+            return
+        dlg = LotesDialog(self, p, self.lotes.get(p, []), int(self.store.reglas.get("vida_util_meses", 24)))
+        self.wait_window(dlg)
+        if dlg.resultado is not None:
+            self.lotes[p] = dlg.resultado
+            self._refrescar()
+
+    def editar_extras(self):
+        dlg = ExtrasDialog(self, self.extras)
+        self.wait_window(dlg)
+        if dlg.resultado is not None:
+            self.extras = dlg.resultado
+            self._extras_btn()
+
+    def _extras_btn(self):
+        self.btn_extras.configure(text=f"+ Extras ({len(self.extras)})")
+
     def _refrescar(self):
         sel = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
         for i, p in enumerate(self.productos):
             f = self.store.ficha_de(p)
-            cajas = sum(l["cajas"] for l in self.lotes[p])
+            cajas = sum(l["cajas"] for l in self.lotes.get(p, []))
             cal = "✔" if self.calidad.get(p) else "—"
             mic = "✔" if self.micro.get(p) else "—"
             fic = f"{f['codigo']} · {f.get('producto', '')[:30]}" if f else "⚠ elegir ficha"
-            self.tree.insert("", tk.END, iid=str(i), values=(p, len(self.lotes[p]), D._miles(cajas), fic,
+            self.tree.insert("", tk.END, iid=str(i), values=(p, len(self.lotes.get(p, [])), D._miles(cajas), fic,
                                                             self.formatos.get(p, ""), cal, mic))
         if sel and self.tree.exists(sel[0]):
             self.tree.selection_set(sel)
@@ -197,7 +262,7 @@ class TabCOANuevo(ttk.Frame):
         if not p:
             return
         if not self.store.fichas:
-            messagebox.showwarning("Fichas", "Primero carga las fichas técnicas (📚 Fichas técnicas).", parent=self)
+            messagebox.showwarning("Fichas", "Primero carga las fichas técnicas (📚 Fichas).", parent=self)
             return
         dlg = SelectorFicha(self, self.store, self._cliente(), p)
         self.wait_window(dlg)
@@ -244,7 +309,12 @@ class TabCOANuevo(ttk.Frame):
 
     def abrir_micro(self):
         if not self.productos:
-            messagebox.showinfo("Microbiología", "Carga primero un PL.", parent=self)
+            messagebox.showinfo("Microbiología", "Carga un PL o crea un COA manual primero.", parent=self)
+            return
+        sin_lotes = [p for p in self.productos if not self.lotes.get(p)]
+        if sin_lotes:
+            messagebox.showinfo("Microbiología", "Falta ingresar los lotes de:\n• " + "\n• ".join(sin_lotes),
+                                parent=self)
             return
         cliente = canonical_client(self._cliente())
         prods_lotes = {p: [l["lote"] for l in self.lotes[p]] for p in self.productos}
@@ -259,10 +329,37 @@ class TabCOANuevo(ttk.Frame):
             self.formatos.update(dlg.get_formatos())
             self._refrescar()
 
+    # ------------------------------------------------------------ carpeta de destino
+    def _carpeta_destino(self, info):
+        """Pregunta dónde guardar (propone la subcarpeta del cliente) y crea 'E-xxxxx PO xxxx' adentro."""
+        aj = self.store.ajustes
+        raiz = aj.get("carpeta_salida") or S.AJUSTES_DEFAULT["carpeta_salida"]
+        if not os.path.isdir(raiz):
+            raiz = config.get("output_folder") or os.path.expanduser("~")
+        cli_key = S.fold(canonical_client(info.get("cliente", "")) or info.get("cliente", ""))
+        inicial = aj.get("carpeta_por_cliente", {}).get(cli_key) or _subcarpeta_cliente(raiz, info.get("cliente", ""))
+        if not inicial or not os.path.isdir(inicial):
+            inicial = raiz if os.path.isdir(raiz) else os.path.expanduser("~")
+        base = filedialog.askdirectory(parent=self, initialdir=inicial, mustexist=False,
+                                       title="¿En qué carpeta guardo? (adentro se crea la carpeta del embarque)")
+        if not base:
+            return None
+        if cli_key:
+            aj.setdefault("carpeta_por_cliente", {})[cli_key] = base
+            self.store.guardar_ajustes()
+        partes = [info.get("embarque", "").strip()]
+        if info.get("po", "").strip():
+            partes.append(f"PO {info['po'].strip()}")
+        nombre = _limpio(" ".join(x for x in partes if x)) or _limpio(
+            f"COA {self.productos[0] if self.productos else ''} {datetime.now():%d-%m-%Y}")
+        destino = os.path.join(base, nombre)
+        os.makedirs(destino, exist_ok=True)
+        return destino
+
     # ------------------------------------------------------------ generar
     def generar(self):
         if not self.productos:
-            messagebox.showinfo("Generar", "Carga primero un PL.", parent=self)
+            messagebox.showinfo("Generar", "Carga un PL o crea un COA manual primero.", parent=self)
             return
         if not (self.var_pdf.get() or self.var_docx.get()):
             messagebox.showinfo("Generar", "Marca PDF, Word o ambos.", parent=self)
@@ -270,6 +367,11 @@ class TabCOANuevo(ttk.Frame):
         sin_ficha = [p for p in self.productos if not self.store.ficha_de(p)]
         if sin_ficha:
             messagebox.showwarning("Generar", "Falta elegir la ficha de:\n• " + "\n• ".join(sin_ficha), parent=self)
+            return
+        sin_lotes = [p for p in self.productos if not self.lotes.get(p)]
+        if sin_lotes:
+            messagebox.showwarning("Generar", "Falta ingresar los lotes de:\n• " + "\n• ".join(sin_lotes),
+                                   parent=self)
             return
         avisos = []
         for p in self.productos:
@@ -288,21 +390,19 @@ class TabCOANuevo(ttk.Frame):
                 parent=self):
             return
         info = {k: v.get().strip() for k, v in self.vars_emb.items()}
-        if not info.get("embarque"):
-            messagebox.showwarning("Generar", "Falta el N° de embarque.", parent=self)
-            return
-        base = self.store.ajustes.get("carpeta_salida") or config.get("output_folder") or os.path.expanduser("~")
         try:
-            destino = carpeta_embarque(base, info["embarque"], info["cliente"])
+            destino = self._carpeta_destino(info)
         except OSError as e:
-            messagebox.showerror("Carpeta", f"No se pudo crear la carpeta de salida:\n{e}", parent=self)
+            messagebox.showerror("Carpeta", f"No se pudo crear la carpeta:\n{e}", parent=self)
+            return
+        if not destino:
             return
         try:
             fecha = datetime.strptime(self.var_fecha.get().strip(), "%d-%m-%Y")
         except ValueError:
             fecha = datetime.now()
         hechos, errores = [], []
-        emb_corto = info["embarque"].replace("E-", "E")
+        emb_corto = info["embarque"].replace("E-", "E") or fecha.strftime("M%y%m%d")
         for i, p in enumerate(self.productos, 1):
             try:
                 ficha = self.store.ficha_de(p)
@@ -313,8 +413,9 @@ class TabCOANuevo(ttk.Frame):
                     store=self.store, info=info, producto=p, lotes=self.lotes[p], ficha=ficha,
                     formato_nombre=fmt_nombre, formato=fmt, micro_resultados=self.micro.get(p, {}),
                     calidad=cal["filas"], brix=cal["brix"], ph=cal["ph"],
-                    coa_no=f"COA-{emb_corto}-{i:02d}", fecha_emision=fecha)
-                nombre = _limpio(f"COA {info['embarque']} {p}")
+                    coa_no=f"COA-{emb_corto}-{i:02d}", fecha_emision=fecha, extras=self.extras,
+                    nota_mix=cal.get("nota_mix", False))
+                nombre = _limpio(" ".join(x for x in ("COA", info["embarque"], p) if x))
                 if self.var_pdf.get():
                     hechos.append(D.generar_pdf(m, os.path.join(destino, nombre + ".pdf")))
                 if self.var_docx.get():
@@ -341,8 +442,8 @@ class TabCOANuevo(ttk.Frame):
             messagebox.showerror("Generar", "Errores:\n" + "\n".join(errores), parent=self)
         if hechos:
             self.lbl_estado.configure(text=f"✔ {len(hechos)} archivo(s) en {destino}", foreground="green")
-            if messagebox.askyesno("Listo", f"Se generaron {len(hechos)} archivo(s).\n\n¿Abrir la carpeta?",
-                                   parent=self):
+            if messagebox.askyesno("Listo", f"Se generaron {len(hechos)} archivo(s) en:\n{destino}\n\n"
+                                            "¿Abrir la carpeta?", parent=self):
                 try:
                     os.startfile(destino)  # type: ignore[attr-defined]
                 except Exception:
@@ -363,6 +464,299 @@ class TabCOANuevo(ttk.Frame):
         self._refrescar()
         if self.store.fichas and "No hay fichas" in str(self.lbl_estado.cget("text")):
             self.lbl_estado.configure(text="")
+
+
+def _subcarpeta_cliente(raiz, cliente):
+    """Subcarpeta de la raíz de exportación cuyo nombre más se parece al cliente."""
+    try:
+        subs = [d for d in os.listdir(raiz) if os.path.isdir(os.path.join(raiz, d))]
+    except OSError:
+        return ""
+    tok_cli = set(re.findall(r"[a-z0-9]{3,}", S.fold(canonical_client(cliente) + " " + cliente)))
+    mejor, puntos = "", 0
+    for d in subs:
+        tok = set(re.findall(r"[a-z0-9]{3,}", S.fold(d)))
+        p = len(tok & tok_cli)
+        if p > puntos:
+            mejor, puntos = d, p
+    return os.path.join(raiz, mejor) if mejor else ""
+
+
+def simple_input(parent, titulo, texto, inicial=""):
+    win = tk.Toplevel(parent)
+    win.title(titulo)
+    win.transient(parent)
+    win.grab_set()
+    ttk.Label(win, text=texto).pack(anchor=tk.W, padx=12, pady=(12, 4))
+    v = tk.StringVar(value=inicial)
+    e = ttk.Entry(win, textvariable=v, width=60)
+    e.pack(padx=12)
+    res = {"v": None}
+
+    def ok(*_):
+        res["v"] = v.get()
+        win.destroy()
+    e.bind("<Return>", ok)
+    bb = ttk.Frame(win)
+    bb.pack(fill=tk.X, padx=12, pady=10)
+    ttk.Button(bb, text="Aceptar", command=ok).pack(side=tk.RIGHT)
+    ttk.Button(bb, text="Cancelar", command=win.destroy).pack(side=tk.RIGHT, padx=6)
+    _centrar(win, parent, 470, 140)
+    e.focus_set()
+    parent.wait_window(win)
+    return res["v"]
+
+
+# =====================================================================
+# COPIAR / PEGAR (Ctrl+C/V/X/A aunque esté Bloq Mayús, y menú con botón derecho)
+# =====================================================================
+
+_INSTALADO = False
+
+
+def instalar_copiar_pegar(root):
+    global _INSTALADO
+    if _INSTALADO:
+        return
+    _INSTALADO = True
+    teclas = {67: "<<Copy>>", 86: "<<Paste>>", 88: "<<Cut>>"}   # keycodes de Windows (C, V, X)
+
+    def ctrl(e):
+        # Las combinaciones normales (c/v/x minúscula) ya las maneja Tk; esto cubre Bloq Mayús y teclados raros
+        if e.keysym in ("c", "v", "x", "a"):
+            if e.keysym == "a":
+                return _sel_todo(e.widget)
+            return None
+        ev = teclas.get(e.keycode)
+        if ev:
+            e.widget.event_generate(ev)
+            return "break"
+        if e.keycode == 65:
+            return _sel_todo(e.widget)
+        return None
+
+    def _sel_todo(w):
+        try:
+            if isinstance(w, tk.Text):
+                w.tag_add("sel", "1.0", "end")
+            else:
+                w.select_range(0, tk.END)
+                w.icursor(tk.END)
+        except tk.TclError:
+            pass
+        return "break"
+
+    menu = tk.Menu(root, tearoff=0)
+    estado = {"w": None}
+
+    def hacer(ev):
+        w = estado["w"]
+        if w is not None:
+            try:
+                w.focus_set()
+                if ev == "todo":
+                    _sel_todo(w)
+                else:
+                    w.event_generate(ev)
+            except tk.TclError:
+                pass
+    menu.add_command(label="Copiar          Ctrl+C", command=lambda: hacer("<<Copy>>"))
+    menu.add_command(label="Pegar            Ctrl+V", command=lambda: hacer("<<Paste>>"))
+    menu.add_command(label="Cortar           Ctrl+X", command=lambda: hacer("<<Cut>>"))
+    menu.add_separator()
+    menu.add_command(label="Seleccionar todo  Ctrl+A", command=lambda: hacer("todo"))
+
+    def popup(e):
+        estado["w"] = e.widget
+        try:
+            e.widget.focus_set()
+            menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    for clase in ("TEntry", "Entry", "Text", "TCombobox"):
+        root.bind_class(clase, "<Control-KeyPress>", ctrl, add="+")
+        root.bind_class(clase, "<Button-3>", popup)
+
+    # En las listas (Treeview): clic derecho copia la fila
+    tmenu = tk.Menu(root, tearoff=0)
+    testado = {"w": None, "item": None}
+
+    def copiar_fila():
+        w, item = testado["w"], testado["item"]
+        if w is not None and item:
+            vals = w.item(item, "values")
+            root.clipboard_clear()
+            root.clipboard_append("\t".join(str(v) for v in vals))
+    tmenu.add_command(label="Copiar fila", command=copiar_fila)
+
+    def tpopup(e):
+        item = e.widget.identify_row(e.y)
+        if item:
+            e.widget.selection_set(item)
+            testado.update(w=e.widget, item=item)
+            tmenu.tk_popup(e.x_root, e.y_root)
+            tmenu.grab_release()
+    root.bind_class("Treeview", "<Button-3>", tpopup)
+    root.bind_class("Treeview", "<Control-c>", lambda e: (testado.update(w=e.widget, item=(e.widget.selection() or [None])[0]),
+                                                          copiar_fila()))
+
+
+# =====================================================================
+# LOTES (editar los del PL o ingresarlos a mano)
+# =====================================================================
+
+class LotesDialog(tk.Toplevel):
+    COLS = (("lote", "Lote", 10), ("produccion", "Producción", 12), ("vencimiento", "Vencimiento", 12),
+            ("cajas", "Cajas", 8), ("neto", "Kg netos", 10))
+
+    def __init__(self, parent, producto, lotes, vida_util):
+        super().__init__(parent)
+        self.title("Lotes")
+        self.transient(parent)
+        self.grab_set()
+        self.vida = vida_util
+        self.resultado = None
+        ttk.Label(self, text=producto, font=("Helvetica", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(10, 0))
+        ttk.Label(self, text="Fechas en formato dd-mm-aaaa. Si el vencimiento queda vacío se calcula como producción + vida útil. "
+                             "Puedes copiar filas desde Excel (Lote, Producción, Vencimiento, Cajas, Kg) "
+                             "y usar 'Pegar desde Excel'.", foreground="gray", wraplength=640).pack(anchor=tk.W, padx=12)
+        pf = ttk.Frame(self)
+        pf.pack(fill=tk.X, padx=12, pady=6)
+        ttk.Label(pf, text="Peso neto por caja (kg):").pack(side=tk.LEFT)
+        self.v_peso = tk.StringVar(value=str(lotes[0].get("peso_unidad", "")) if lotes else "")
+        ttk.Entry(pf, textvariable=self.v_peso, width=10).pack(side=tk.LEFT, padx=6)
+        cont = ttk.Frame(self)
+        cont.pack(fill=tk.BOTH, expand=True, padx=12)
+        canvas = tk.Canvas(cont, highlightthickness=0)
+        sb = ttk.Scrollbar(cont, orient=tk.VERTICAL, command=canvas.yview)
+        self.sf = ttk.Frame(canvas)
+        canvas.create_window((0, 0), window=self.sf, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        self.sf.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.LEFT, fill=tk.Y)
+        for i, (_, t, w) in enumerate(self.COLS):
+            ttk.Label(self.sf, text=t, font=("Helvetica", 8, "bold")).grid(row=0, column=i, padx=3, sticky=tk.W)
+        self.filas = []
+        for l in lotes:
+            self._fila(l["lote"], D._fmt_fecha(l["produccion"]), D._fmt_fecha(l["vencimiento"]),
+                       D._miles(l["cajas"]).replace(",", ""), D._miles(l["neto"]).replace(",", "") if l["neto"] else "")
+        if not lotes:
+            self._fila()
+        bb = ttk.Frame(self)
+        bb.pack(fill=tk.X, padx=12, pady=8)
+        ttk.Button(bb, text="+ Lote", command=self._fila).pack(side=tk.LEFT)
+        ttk.Button(bb, text="📋 Pegar desde Excel", command=self._pegar).pack(side=tk.LEFT, padx=6)
+        ttk.Button(bb, text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
+        ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
+        _centrar(self, parent, 700, 520)
+
+    def _fila(self, *vals):
+        r = len(self.filas) + 1
+        vs = []
+        for i, (_, _, w) in enumerate(self.COLS):
+            v = tk.StringVar(value=vals[i] if i < len(vals) else "")
+            ttk.Entry(self.sf, textvariable=v, width=w).grid(row=r, column=i, padx=3, pady=1, sticky=tk.W)
+            vs.append(v)
+        b = ttk.Button(self.sf, text="✕", width=2)
+        b.grid(row=r, column=len(self.COLS), padx=2)
+        b.configure(command=lambda vs=vs: [v.set("") for v in vs])
+        self.filas.append(vs)
+
+    def _pegar(self):
+        try:
+            txt = self.clipboard_get()
+        except tk.TclError:
+            return
+        vacias = [vs for vs in self.filas if not any(v.get().strip() for v in vs)]
+        for linea in txt.splitlines():
+            celdas = [c.strip() for c in linea.split("\t")]
+            if not celdas or not celdas[0] or not re.search(r"\d", celdas[0]):
+                continue
+            if vacias:
+                vs = vacias.pop(0)
+                for v, c in zip(vs, celdas):
+                    v.set(c)
+            else:
+                self._fila(*celdas)
+
+    def _ok(self):
+        from datetime import timedelta
+        out, errores = [], []
+        peso = self.v_peso.get().strip().replace(",", ".")
+        for vs in self.filas:
+            lote, prod, venc, cajas, neto = (v.get().strip() for v in vs)
+            if not lote:
+                continue
+            fp = D._fecha(prod.replace(".", "-")) if prod else None
+            if prod and not fp:
+                errores.append(f"Lote {lote}: fecha de producción '{prod}' no válida (dd-mm-aaaa)")
+            fv = D._fecha(venc.replace(".", "-")) if venc else (
+                fp + timedelta(days=round(self.vida * 30.44)) if fp else None)
+            try:
+                nc = float(cajas.replace(".", "").replace(",", ".")) if cajas else 0
+            except ValueError:
+                nc = 0
+                errores.append(f"Lote {lote}: cajas '{cajas}' no es un número")
+            try:
+                nn = float(neto.replace(",", ".")) if neto else 0
+            except ValueError:
+                nn = 0
+            if not nn and nc and peso:
+                try:
+                    nn = round(nc * float(peso), 2)
+                except ValueError:
+                    pass
+            out.append({"lote": lote, "cajas": nc, "neto": nn, "bruto": 0, "produccion": fp, "vencimiento": fv,
+                        "peso_unidad": peso})
+        if errores:
+            messagebox.showwarning("Lotes", "\n".join(errores[:10]), parent=self)
+            return
+        self.resultado = out
+        self.destroy()
+
+
+class ExtrasDialog(tk.Toplevel):
+    """Campos adicionales que se imprimen en la banda del embarque (ej. Invoice, Vessel, Booking)."""
+
+    def __init__(self, parent, extras):
+        super().__init__(parent)
+        self.title("Campos extra")
+        self.transient(parent)
+        self.grab_set()
+        self.resultado = None
+        ttk.Label(self, text="Se imprimen junto a los datos del embarque (en inglés, tal cual los escribas).",
+                  foreground="gray").pack(anchor=tk.W, padx=12, pady=(10, 4))
+        self.body = ttk.Frame(self)
+        self.body.pack(fill=tk.X, padx=12)
+        ttk.Label(self.body, text="Etiqueta").grid(row=0, column=0, sticky=tk.W)
+        ttk.Label(self.body, text="Valor").grid(row=0, column=1, sticky=tk.W)
+        self.filas = []
+        for e, v in extras or []:
+            self._fila(e, v)
+        if not extras:
+            for e in ("Invoice", "Vessel", "Booking"):
+                self._fila(e, "")
+        bb = ttk.Frame(self)
+        bb.pack(fill=tk.X, padx=12, pady=8)
+        ttk.Button(bb, text="+ Campo", command=lambda: self._fila("", "")).pack(side=tk.LEFT)
+        ttk.Button(bb, text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
+        ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
+        _centrar(self, parent, 520, 320)
+
+    def _fila(self, e, v):
+        r = len(self.filas) + 1
+        ve, vv = tk.StringVar(value=e), tk.StringVar(value=v)
+        ttk.Entry(self.body, textvariable=ve, width=22).grid(row=r, column=0, padx=2, pady=1)
+        ttk.Entry(self.body, textvariable=vv, width=40).grid(row=r, column=1, padx=2, pady=1)
+        self.filas.append((ve, vv))
+
+    def _ok(self):
+        self.resultado = [(e.get().strip(), v.get().strip()) for e, v in self.filas
+                          if e.get().strip() and v.get().strip()]
+        self.destroy()
 
 
 # =====================================================================
@@ -459,7 +853,8 @@ class CalidadDialog(tk.Toplevel):
         ttk.Label(self, text=producto, font=("Helvetica", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(10, 0))
         ttk.Label(self, text=f"Ficha {ficha['codigo']} · {ficha.get('producto', '')}. "
                              "Los límites vienen de la ficha; si corriges uno, queda guardado para esa ficha. "
-                             "Los parámetros sin resultado no se imprimen.",
+                             "Los parámetros sin resultado no se imprimen. En mezclas, el límite es el promedio "
+                             "de los ingredientes (el detalle por fruta queda en el Excel).",
                   foreground="gray", wraplength=760).pack(anchor=tk.W, padx=12, pady=(0, 6))
         cont = ttk.Frame(self)
         cont.pack(fill=tk.BOTH, expand=True, padx=12)
@@ -480,10 +875,14 @@ class CalidadDialog(tk.Toplevel):
         self._fila("°Brix", brix_prev.get("limite", ficha.get("brix", "")), brix_prev.get("resultado", ""), fijo=True)
         self._fila("pH", ph_prev.get("limite", ficha.get("ph", "")), ph_prev.get("resultado", ""), fijo=True)
         editados = ficha.get("limites_editados", {})
+        self.nota_mix = False
         for d in S.defectos_para_coa(ficha):
             pv = prev.get(d["parametro"], {})
-            self._fila(d["parametro"], pv.get("limite", editados.get(d["parametro"], d["limite"])),
-                       pv.get("resultado", ""))
+            lim = editados.get(d["parametro"], d["limite"])
+            lim_prom, se_prom = S.promedio_limite(lim)
+            if se_prom:
+                self.nota_mix = True
+            self._fila(d["parametro"], pv.get("limite", lim_prom), pv.get("resultado", ""), orig=lim)
         for nombre, pv in prev.items():
             if not any(f[0].get() == nombre for f in self.filas):
                 self._fila(nombre, pv.get("limite", ""), pv.get("resultado", ""))
@@ -496,7 +895,7 @@ class CalidadDialog(tk.Toplevel):
         _centrar(self, parent, 900, 600)
         self.after(100, lambda: register_arrow_nav([f[2] for f in self.filas]) if self.filas else None)
 
-    def _fila(self, nombre, limite, resultado, fijo=False):
+    def _fila(self, nombre, limite, resultado, fijo=False, orig=None):
         r = len(self.filas) + 1
         vn, vl, vr = tk.StringVar(value=nombre), tk.StringVar(value=limite), tk.StringVar(value=resultado)
         en = ttk.Entry(self.sf, textvariable=vn, width=26, state="readonly" if fijo else "normal")
@@ -504,7 +903,9 @@ class CalidadDialog(tk.Toplevel):
         ttk.Entry(self.sf, textvariable=vl, width=44).grid(row=r, column=1, padx=4, pady=2, sticky=tk.W)
         er = ttk.Entry(self.sf, textvariable=vr, width=14)
         er.grid(row=r, column=2, padx=4, pady=2)
-        self.filas.append((vn, vl, er, vr, fijo, limite))
+        self.filas.append((vn, vl, er, vr, fijo, limite if orig is None else orig))
+        if orig is not None and orig != limite and not fijo:
+            ttk.Label(self.sf, text="promedio", foreground="#16324F").grid(row=r, column=3, sticky=tk.W)
 
     def _ceros(self):
         for vn, vl, er, vr, fijo, _ in self.filas:
@@ -522,14 +923,14 @@ class CalidadDialog(tk.Toplevel):
                 ph = {"limite": l, "resultado": r}
             elif n:
                 filas.append({"parametro": n, "limite": l, "resultado": r})
-                if l != lim_orig:
+                if l != lim_orig and l != S.promedio_limite(lim_orig)[0]:
                     editados[n] = l
         if editados != self.ficha.get("limites_editados", {}):
             self.ficha["limites_editados"] = editados
             aviso = self.store.guardar_db()
             if aviso:
                 messagebox.showwarning("Base de fichas", aviso, parent=self)
-        self.resultado = {"filas": filas, "brix": brix, "ph": ph}
+        self.resultado = {"filas": filas, "brix": brix, "ph": ph, "nota_mix": self.nota_mix}
         self.destroy()
 
 
@@ -554,13 +955,27 @@ class AjustesDialog(tk.Toplevel):
                  ("Imagen de firma", "firma_img", "img"), ("Logo por defecto", "logo_img", "img"),
                  ("Empresa", "empresa", None), ("Dirección", "direccion", None),
                  ("Carpeta de fichas técnicas", "carpeta_fichas", "dir"),
-                 ("Carpeta de salida (vacío = la del programa)", "carpeta_salida", "dir")]
+                 ("Carpeta de exportación (con subcarpetas por cliente)", "carpeta_salida", "dir")]
         for i, (etq, k, tipo) in enumerate(filas):
             ttk.Label(g, text=etq).grid(row=i, column=0, sticky=tk.E, padx=4, pady=3)
-            ttk.Entry(g, textvariable=self.v[k], width=62).grid(row=i, column=1, sticky=tk.W, pady=3)
+            ttk.Entry(g, textvariable=self.v[k], width=44).grid(row=i, column=1, sticky=tk.W, pady=3)
             if tipo:
                 ttk.Button(g, text="…", width=3, command=lambda k=k, t=tipo: self._buscar(k, t)).grid(
                     row=i, column=2, padx=3)
+        cf = ttk.LabelFrame(self, text=" Colores del documento ")
+        cf.pack(fill=tk.X, padx=12, pady=4)
+        self.colores = {}
+        for i, (k, etq, defecto) in enumerate((("color_principal", "Principal (títulos, encabezados de tabla)", "16324F"),
+                                               ("color_suave", "Suave (fondos de bandas y filas de spec)", "EEF3F8"))):
+            v = tk.StringVar(value=(a.get(k) or defecto).lstrip("#").upper())
+            ttk.Label(cf, text=etq).grid(row=i, column=0, sticky=tk.E, padx=4, pady=3)
+            muestra = tk.Label(cf, width=4, relief="solid", bd=1, bg="#" + v.get())
+            muestra.grid(row=i, column=1, padx=4)
+            ttk.Entry(cf, textvariable=v, width=9).grid(row=i, column=2, padx=2)
+            ttk.Button(cf, text="Elegir…", command=lambda v=v, mu=muestra: self._color(v, mu)).grid(row=i, column=3)
+            ttk.Button(cf, text="Original", command=lambda v=v, mu=muestra, d=defecto: (v.set(d), mu.configure(bg="#" + d))
+                       ).grid(row=i, column=4, padx=4)
+            self.colores[k] = v
         lf = ttk.LabelFrame(self, text=" Logo por cliente (si el nombre del cliente contiene la palabra) ")
         lf.pack(fill=tk.BOTH, expand=True, padx=12, pady=6)
         self.lf_body = ttk.Frame(lf)
@@ -574,13 +989,20 @@ class AjustesDialog(tk.Toplevel):
         bb.pack(fill=tk.X, padx=12, pady=8)
         ttk.Button(bb, text="Guardar", command=self._guardar).pack(side=tk.RIGHT)
         ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
-        _centrar(self, parent, 820, 520)
+        _centrar(self, parent, 900, 640)
+
+    def _color(self, var, muestra):
+        from tkinter import colorchooser
+        _, hexa = colorchooser.askcolor(color="#" + var.get(), parent=self, title="Elegir color")
+        if hexa:
+            var.set(hexa.lstrip("#").upper())
+            muestra.configure(bg=hexa)
 
     def _fila_logo(self, cliente, logo):
         r = len(self.logos)
         vc, vl = tk.StringVar(value=cliente), tk.StringVar(value=logo)
         ttk.Entry(self.lf_body, textvariable=vc, width=18).grid(row=r, column=0, padx=3, pady=2)
-        ttk.Entry(self.lf_body, textvariable=vl, width=60).grid(row=r, column=1, padx=3, pady=2)
+        ttk.Entry(self.lf_body, textvariable=vl, width=48).grid(row=r, column=1, padx=3, pady=2)
         ttk.Button(self.lf_body, text="…", width=3,
                    command=lambda: self._buscar_var(vl)).grid(row=r, column=2, padx=3)
         self.logos.append((vc, vl))
@@ -610,6 +1032,10 @@ class AjustesDialog(tk.Toplevel):
     def _guardar(self):
         for k, v in self.v.items():
             self.store.ajustes[k] = v.get().strip()
+        for k, v in self.colores.items():
+            val = v.get().strip().lstrip("#").upper()
+            if re.fullmatch(r"[0-9A-F]{6}", val):
+                self.store.ajustes[k] = val
         self.store.ajustes["logos_cliente"] = [{"cliente": c.get().strip(), "logo": l.get().strip()}
                                                for c, l in self.logos if c.get().strip()]
         self.store.guardar_ajustes()

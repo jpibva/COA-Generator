@@ -110,7 +110,8 @@ def corto_spec(spec):
 
 
 def construir_modelo(*, store, info, producto, lotes, ficha, formato_nombre, formato,
-                     micro_resultados, calidad, brix, ph, coa_no, fecha_emision=None):
+                     micro_resultados, calidad, brix, ph, coa_no, fecha_emision=None, extras=None,
+                     nota_mix=False):
     """Junta todo lo necesario para dibujar el COA de un producto."""
     import coa3_specs as S
     from coa3_specs import clave_std_param
@@ -151,6 +152,10 @@ def construir_modelo(*, store, info, producto, lotes, ficha, formato_nombre, for
         "firmante": store.ajustes.get("firmante", ""), "cargo": store.ajustes.get("cargo", ""),
         "firma_img": S.ruta_img(store.ajustes.get("firma_img", "")), "logo_img": store.logo_para(cliente),
         "empresa": store.ajustes.get("empresa", ""), "direccion": store.ajustes.get("direccion", ""),
+        "extras": [(e, v) for e, v in (extras or []) if str(e).strip() and str(v).strip()],
+        "color1": (store.ajustes.get("color_principal") or AZUL).lstrip("#").upper(),
+        "color2": (store.ajustes.get("color_suave") or CLARO).lstrip("#").upper(),
+        "nota_mix": nota_mix,
     }
 
 
@@ -162,18 +167,37 @@ def _rango(r):
 
 
 def datos_banda(m):
-    """Pares (etiqueta, valor) de la banda de producto (sin temperaturas)."""
+    """Pares (etiqueta, valor) de la banda de producto. Los campos vacíos no se imprimen."""
     unidad = m["peso_unidad"]
-    return [
+    pares = [
         ("Customer", m["cliente"]),
-        ("Container / Seal", " / ".join(x for x in (m["contenedor"], m["sello"]) if x)),
+        ("Container", m["contenedor"]),
+        ("Seal", m["sello"]),
         ("Temp. recorder", m["recorder"]),
         ("Load", m["carga"]),
         ("Net weight / case", f"{unidad} kg" if unidad else ""),
-        ("Net / gross weight", f"{_miles(m['neto'])} / {_miles(m['bruto'])} kg" if m["neto"] else ""),
+        ("Net / gross weight", (f"{_miles(m['neto'])} / {_miles(m['bruto'])} kg" if m["bruto"] else
+                                f"{_miles(m['neto'])} kg") if m["neto"] else ""),
         ("Production", _rango(m["rango_prod"])),
         ("Best before", _rango(m["rango_venc"])),
     ]
+    pares += [(e, v) for e, v in m.get("extras", [])]
+    return [(e, str(v)) for e, v in pares if str(v or "").strip() and str(e or "").strip()]
+
+
+def tabla_lotes(m):
+    """Encabezado y filas del detalle de lotes (con fila de total)."""
+    hay_neto = any(l.get("neto") for l in m["lotes"])
+    hay_venc = any(l.get("vencimiento") for l in m["lotes"])
+    enc = ["Lot", "Production date"] + (["Best before"] if hay_venc else []) + ["Cases"] + \
+          (["Net weight (kg)"] if hay_neto else [])
+    filas = []
+    for l in m["lotes"]:
+        f = [l["lote"], _fmt_fecha(l["produccion"])] + ([_fmt_fecha(l["vencimiento"])] if hay_venc else [])
+        f += [_miles(l["cajas"])] + ([_miles(l["neto"])] if hay_neto else [])
+        filas.append(f)
+    total = ["Total", ""] + ([""] if hay_venc else []) + [_miles(m["cajas"])] + ([_miles(m["neto"])] if hay_neto else [])
+    return enc, filas, total
 
 
 def filas_calidad(m):
@@ -232,14 +256,12 @@ def tabla_micro(m):
                 filas.append(fila)
             bloques.append((ini, len(filas) - 1))
         return enc, [spec, spec_c], filas, bloques
-    mostrar_cajas = len(cols) <= 9
-    enc = ["Lot", "Production"] + (["Cases"] if mostrar_cajas else []) + [encabezado_col(c) for c in cols]
-    spec = ["Spec.", ""] + ([""] if mostrar_cajas else []) + [corto_spec(c["spec"]) for c in cols]
+    enc = ["Lot"] + [encabezado_col(c) for c in cols]
+    spec = ["Spec."] + [corto_spec(c["spec"]) for c in cols]
     filas = []
     for l in m["lotes"]:
         r = res.get(l["lote"], {})
-        fila = [l["lote"], _fmt_fecha(l["produccion"])] + ([_miles(l["cajas"])] if mostrar_cajas else [])
-        fila += [r.get(c["clave"], "") for c in cols]
+        fila = [l["lote"]] + [r.get(c["clave"], "") for c in cols]
         filas.append(fila)
     return enc, [spec], filas, [(i, i) for i in range(len(filas))]
 
@@ -297,8 +319,9 @@ def generar_pdf(m, ruta):
     from reportlab.pdfgen import canvas as rl_canvas
 
     F, FB = _registrar_fuentes()
-    azul = colors.HexColor("#" + AZUL)
-    claro = colors.HexColor("#" + CLARO)
+    C1, C2 = m.get("color1") or AZUL, m.get("color2") or CLARO
+    azul = colors.HexColor("#" + C1)
+    claro = colors.HexColor("#" + C2)
     gris = colors.HexColor("#" + GRIS)
     linea = colors.HexColor("#" + LINEA)
     W, H = letter
@@ -341,7 +364,7 @@ def generar_pdf(m, ruta):
             self.setFillColor(gris)
             izq = "Continues on next page" if n < total else "End of certificate"
             self.drawString(M, 0.45 * inch, _txt_seguro(izq))
-            self.drawRightString(W - M, 0.45 * inch, _txt_seguro(f"{ref} · Page {n} of {total}"))
+            self.drawRightString(W - M, 0.45 * inch, _txt_seguro(f"{ref + ' · ' if ref else ''}Page {n} of {total}"))
             if n > 1:
                 # encabezado compacto de continuación
                 self.setFont(F, 8)
@@ -379,30 +402,38 @@ def generar_pdf(m, ruta):
                            ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
     h += [t, Spacer(1, 10)]
 
-    # ---------- tiles: embarque, PO, lotes
+    # ---------- tiles: embarque, PO, lotes (los vacíos no se muestran)
     def tile(etq, val, oscuro=True, extra=""):
         c = colors.white if oscuro else colors.black
-        return [P(etq, size=7.5, color=colors.HexColor("#C9D4E0") if oscuro else gris),
+        return [P(etq, size=7.5, color=colors.HexColor("#DDE4EC") if oscuro else gris),
                 P(_esc(val) + (f"<font size=9> {_esc(extra)}</font>" if extra else ""), raw=True, size=17, bold=True,
                   color=c, leading=20)]
     n_lotes = len(m["lotes"])
-    tiles = Table([[tile("Shipment", m["embarque"] or "—"), tile("Purchase order", f"PO {m['po']}" if m["po"] else "—"),
-                    tile("Lots in this shipment", f"{n_lotes} lot{'s' if n_lotes != 1 else ''}", False,
-                         f"· {_miles(m['cajas'])} cases")]],
-                  colWidths=[ancho * 0.33, ancho * 0.33, ancho * 0.34])
+    lista = []
+    if m["embarque"]:
+        lista.append(tile("Shipment", m["embarque"]))
+    if m["po"]:
+        lista.append(tile("Purchase order", f"PO {m['po']}"))
+    lista.append(tile("Lots", f"{n_lotes} lot{'s' if n_lotes != 1 else ''}", False, f"· {_miles(m['cajas'])} cases"))
+    nt = len(lista)
+    tiles = Table([lista], colWidths=[ancho / nt] * nt)
     tiles.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (1, 0), azul), ("BACKGROUND", (2, 0), (2, 0), claro),
+        ("BACKGROUND", (0, 0), (nt - 2, 0), azul) if nt > 1 else ("BACKGROUND", (0, 0), (0, 0), claro),
+        ("BACKGROUND", (nt - 1, 0), (nt - 1, 0), claro),
         ("LEFTPADDING", (0, 0), (-1, -1), 9), ("TOPPADDING", (0, 0), (-1, -1), 7),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 8), ("LINEAFTER", (0, 0), (1, 0), 4, colors.white),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 8), ("LINEAFTER", (0, 0), (nt - 2, 0), 4, colors.white),
     ]))
     h += [tiles, Spacer(1, 8)]
 
-    # ---------- banda de producto
+    # ---------- banda de producto (datos del embarque)
     pares = datos_banda(m)
-    celdas = [[P(e, size=7, color=gris), P(v or "—", size=8.5)] for e, v in pares]
-    grid = [[celdas[i], celdas[i + 1], celdas[i + 2], celdas[i + 3]] for i in (0, 4)]
+    celdas = [[P(e, size=7, color=gris), P(v, size=8.5)] for e, v in pares]
+    while len(celdas) % 4:
+        celdas.append("")
+    grid = [celdas[i:i + 4] for i in range(0, len(celdas), 4)]
     cab = P(f"<b>{_esc(m['producto'])}</b>"
-            + (f"  <font size=8 color='#{GRIS}'>· Spec {_esc(m['ficha'])}</font>" if m["ficha"] else ""), raw=True, size=11.5)
+            + (f"  <font size=8 color='#{GRIS}'>· Spec {_esc(m['ficha'])}</font>" if m["ficha"] else ""), raw=True,
+            size=11.5)
     banda = Table([[cab, "", "", ""]] + grid, colWidths=[ancho / 4] * 4)
     banda.setStyle(TableStyle([
         ("SPAN", (0, 0), (-1, 0)), ("BACKGROUND", (0, 0), (-1, -1), claro),
@@ -411,6 +442,21 @@ def generar_pdf(m, ruta):
         ("TOPPADDING", (0, 0), (-1, 0), 8), ("BOTTOMPADDING", (0, -1), (-1, -1), 8),
     ]))
     h += [banda, Spacer(1, 10)]
+
+    # ---------- detalle de lotes
+    enc_l, filas_l, total_l = tabla_lotes(m)
+    data_l = [[P(x, size=7.5, bold=True, color=colors.white, align=1 if i else 0) for i, x in enumerate(enc_l)]]
+    for f in filas_l:
+        data_l.append([P(x, size=8, bold=(i == 0), align=1 if i else 0) for i, x in enumerate(f)])
+    data_l.append([P(x, size=8, bold=True, align=1 if i else 0) for i, x in enumerate(total_l)])
+    tl = LongTable(data_l, colWidths=[ancho / len(enc_l)] * len(enc_l), repeatRows=1)
+    tl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), azul), ("LINEBELOW", (0, 1), (-1, -2), 0.35, linea),
+        ("LINEABOVE", (0, -1), (-1, -1), 0.8, azul), ("BACKGROUND", (0, -1), (-1, -1), claro),
+        ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    h += [P("<b>Lot detail</b>", raw=True, size=9.5), Spacer(1, 3), tl, Spacer(1, 10)]
 
     # ---------- calidad + pesticidas
     fc = filas_calidad(m)
@@ -453,15 +499,15 @@ def generar_pdf(m, ruta):
     enc, specs, filas, bloques = tabla_micro(m)
     n_series = m["micro_tipo"] == "n_series"
     tam = 7 if len(enc) <= 11 else 6.2
-    data = [[P(x, size=tam, bold=True, color=colors.white, align=1 if i else 0) for i, x in enumerate(enc)]]
+    tam_enc = tam if len(enc) <= 11 else 5.6
+    data = [[P(x, size=tam_enc, bold=True, color=colors.white, align=1 if i else 0) for i, x in enumerate(enc)]]
     for sr in specs:
         data.append([P(x, size=tam - 0.4, bold=(i == 0), color=colors.HexColor("#333333"), align=1 if i else 0)
                      for i, x in enumerate(sr)])
     for fila in filas:
         data.append([P(x, size=tam + 0.5, bold=(i == 0), align=1 if i else 0) for i, x in enumerate(fila)])
-    fijos = 2 if n_series else (3 if "Cases" in enc else 2)
-    anchos_fijos = ([0.95 * inch, 0.32 * inch] if n_series else
-                    [0.62 * inch, 0.78 * inch] + ([0.5 * inch] if fijos == 3 else []))
+    fijos = 2 if n_series else 1
+    anchos_fijos = [0.95 * inch, 0.32 * inch] if n_series else [0.62 * inch]
     resto = (ancho - sum(anchos_fijos)) / max(1, len(enc) - fijos)
     col_w = anchos_fijos + [resto] * (len(enc) - fijos)
     nrep = 1 + len(specs)
@@ -487,10 +533,12 @@ def generar_pdf(m, ruta):
           Spacer(1, 3), mt, Spacer(1, 8)]
 
     notas = ("Neg. = negative; ND = not detected; Y+M = combined yeast and mold. "
-             f"Covers all {n_lotes} lot{'s' if n_lotes != 1 else ''} ({_miles(m['cajas'])} cases) of "
-             f"shipment {m['embarque']}.")
+             f"Covers all {n_lotes} lot{'s' if n_lotes != 1 else ''} ({_miles(m['cajas'])} cases)"
+             + (f" of shipment {m['embarque']}." if m["embarque"] else "."))
     if n_series:
         notas += " m = acceptable level; M = rejection level; c = max. samples between m and M."
+    if m.get("nota_mix"):
+        notas += " Defect limits for blends are the average of the ingredient limits."
     h.append(P(notas, size=7, color=gris))
     h.append(Spacer(1, 14))
 
@@ -541,7 +589,8 @@ def generar_docx(m, ruta):
     from docx.oxml.ns import qn
     from docx.shared import Inches, Pt, RGBColor
 
-    azul = RGBColor.from_string(AZUL)
+    C1, C2 = m.get("color1") or AZUL, m.get("color2") or CLARO
+    azul = RGBColor.from_string(C1)
     gris = RGBColor.from_string(GRIS)
     doc = Document()
     est = doc.styles["Normal"]
@@ -626,7 +675,7 @@ def generar_docx(m, ruta):
     def pie(footer):
         p = footer.paragraphs[0]
         p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-        r = p.add_run(f"{ref} · Page ")
+        r = p.add_run(f"{ref + ' · ' if ref else ''}Page ")
         r.font.size = Pt(7.5)
         r.font.color.rgb = gris
         campo(p, "PAGE")
@@ -662,24 +711,28 @@ def generar_docx(m, ruta):
     texto(t.cell(0, 1), f"No. {m['coa_no']} · Issued {_fmt_fecha(m['fecha_emision'])}", 8, color=gris,
           align=WD_ALIGN_PARAGRAPH.RIGHT, nuevo=True)
 
-    # tiles
+    # tiles (los vacíos no se muestran)
     n_lotes = len(m["lotes"])
-    t = doc.add_table(rows=1, cols=3)
+    datos = []
+    if m["embarque"]:
+        datos.append(("Shipment", m["embarque"], True))
+    if m["po"]:
+        datos.append(("Purchase order", f"PO {m['po']}", True))
+    datos.append(("Lots", f"{n_lotes} lot{'s' if n_lotes != 1 else ''} · {_miles(m['cajas'])} cases", False))
+    t = doc.add_table(rows=1, cols=len(datos))
     bordes(t, interior_h=False)
-    anchos(t, [ancho / 3] * 3)
-    datos = [("Shipment", m["embarque"] or "—", True), ("Purchase order", f"PO {m['po']}" if m["po"] else "—", True),
-             ("Lots in this shipment", f"{n_lotes} lot{'s' if n_lotes != 1 else ''} · {_miles(m['cajas'])} cases",
-              False)]
+    anchos(t, [ancho / len(datos)] * len(datos))
     for i, (e, v, osc) in enumerate(datos):
         c = t.cell(0, i)
-        sombrear(c, AZUL if osc else CLARO)
-        texto(c, e, 7.5, color=RGBColor(0xC9, 0xD4, 0xE0) if osc else gris)
+        sombrear(c, C1 if osc else C2)
+        texto(c, e, 7.5, color=RGBColor(0xDD, 0xE4, 0xEC) if osc else gris)
         texto(c, v, 15 if osc else 12, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF) if osc else None, nuevo=True)
     doc.add_paragraph()
 
     # banda de producto
     pares = datos_banda(m)
-    t = doc.add_table(rows=3, cols=4)
+    nfil = 1 + (len(pares) + 3) // 4
+    t = doc.add_table(rows=nfil, cols=4)
     bordes(t, interior_h=False)
     anchos(t, [ancho / 4] * 4)
     c0 = t.cell(0, 0).merge(t.cell(0, 3))
@@ -689,10 +742,30 @@ def generar_docx(m, ruta):
     for i, (e, v) in enumerate(pares):
         c = t.cell(1 + i // 4, i % 4)
         texto(c, e, 7, color=gris)
-        texto(c, v or "—", 8.5, nuevo=True)
+        texto(c, v, 8.5, nuevo=True)
     for fila in t.rows:
         for c in fila.cells:
-            sombrear(c, CLARO)
+            sombrear(c, C2)
+    doc.add_paragraph()
+
+    # detalle de lotes
+    enc_l, filas_l, total_l = tabla_lotes(m)
+    texto(doc.add_paragraph(), "Lot detail", 9.5, bold=True)
+    tl = doc.add_table(rows=2 + len(filas_l), cols=len(enc_l))
+    bordes(tl)
+    anchos(tl, [ancho / len(enc_l)] * len(enc_l))
+    for i, x in enumerate(enc_l):
+        sombrear(tl.cell(0, i), C1)
+        texto(tl.cell(0, i), x, 7.5, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF),
+              align=WD_ALIGN_PARAGRAPH.CENTER if i else None)
+    for j, f in enumerate(filas_l, 1):
+        for i, x in enumerate(f):
+            texto(tl.cell(j, i), x, 8, bold=(i == 0), align=WD_ALIGN_PARAGRAPH.CENTER if i else None)
+    for i, x in enumerate(total_l):
+        sombrear(tl.cell(len(filas_l) + 1, i), C2)
+        texto(tl.cell(len(filas_l) + 1, i), x, 8, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER if i else None)
+    trPr = tl.rows[0]._tr.get_or_add_trPr()
+    trPr.append(OxmlElement("w:tblHeader"))
     doc.add_paragraph()
 
     # pesticidas + organoléptico
@@ -706,7 +779,7 @@ def generar_docx(m, ruta):
         e = OxmlElement(f"w:{lado}")
         e.set(qn("w:val"), "single")
         e.set(qn("w:sz"), "12")
-        e.set(qn("w:color"), AZUL)
+        e.set(qn("w:color"), C1)
         tb.append(e)
     tcPr.append(tb)
     texto(caja, "PESTICIDES DECLARATION", 7, bold=True, color=azul)
@@ -734,7 +807,7 @@ def generar_docx(m, ruta):
     bordes(q)
     anchos(q, [ancho * 0.30, ancho * 0.55, ancho * 0.15])
     for i, e in enumerate(("Parameter", "Limit", "Result")):
-        sombrear(q.cell(0, i), AZUL)
+        sombrear(q.cell(0, i), C1)
         texto(q.cell(0, i), e, 7.5, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF),
               align=WD_ALIGN_PARAGRAPH.RIGHT if i == 2 else None)
     for j, (par, lim, res) in enumerate(fc, 1):
@@ -757,18 +830,18 @@ def generar_docx(m, ruta):
     mt = doc.add_table(rows=nrep + len(filas), cols=len(enc))
     mt.alignment = WD_TABLE_ALIGNMENT.CENTER
     bordes(mt)
-    fijos = 2 if n_series else (3 if "Cases" in enc else 2)
-    aw = ([0.95, 0.32] if n_series else [0.62, 0.78] + ([0.5] if fijos == 3 else []))
+    fijos = 2 if n_series else 1
+    aw = [0.95, 0.32] if n_series else [0.75]
     resto = (ancho - sum(aw)) / max(1, len(enc) - fijos)
     anchos(mt, aw + [resto] * (len(enc) - fijos))
     tam = 7 if len(enc) <= 11 else 6
     for i, x in enumerate(enc):
-        sombrear(mt.cell(0, i), AZUL)
+        sombrear(mt.cell(0, i), C1)
         texto(mt.cell(0, i), x, tam, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF),
               align=WD_ALIGN_PARAGRAPH.CENTER if i else None)
     for k, sr in enumerate(specs, 1):
         for i, x in enumerate(sr):
-            sombrear(mt.cell(k, i), CLARO)
+            sombrear(mt.cell(k, i), C2)
             texto(mt.cell(k, i), x, tam - 0.5, bold=(i == 0), align=WD_ALIGN_PARAGRAPH.CENTER if i else None)
     for j, fila in enumerate(filas):
         for i, x in enumerate(fila):
@@ -789,10 +862,12 @@ def generar_docx(m, ruta):
                     par.paragraph_format.keep_with_next = True
     doc.add_paragraph()
     notas = ("Neg. = negative; ND = not detected; Y+M = combined yeast and mold. "
-             f"Covers all {n_lotes} lot{'s' if n_lotes != 1 else ''} ({_miles(m['cajas'])} cases) of shipment "
-             f"{m['embarque']}.")
+             f"Covers all {n_lotes} lot{'s' if n_lotes != 1 else ''} ({_miles(m['cajas'])} cases)"
+             + (f" of shipment {m['embarque']}." if m["embarque"] else "."))
     if n_series:
         notas += " m = acceptable level; M = rejection level; c = max. samples between m and M."
+    if m.get("nota_mix"):
+        notas += " Defect limits for blends are the average of the ingredient limits."
     texto(doc.add_paragraph(), notas, 7, color=gris)
     doc.add_paragraph()
 
@@ -801,7 +876,7 @@ def generar_docx(m, ruta):
     bordes(t, interior_h=False)
     anchos(t, [1.8, ancho * 0.36, ancho - 1.8 - ancho * 0.36])
     for c in t.rows[0].cells:
-        sombrear(c, CLARO)
+        sombrear(c, C2)
     if m["firma_img"] and os.path.exists(m["firma_img"]):
         try:
             t.cell(0, 0).paragraphs[0].add_run().add_picture(m["firma_img"], height=Inches(0.55))
