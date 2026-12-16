@@ -181,6 +181,7 @@ def construir_modelo(*, store, info, producto, lotes, ficha, formato_nombre, for
         "color2": (store.ajustes.get("color_suave") or CLARO).lstrip("#").upper(),
         "nota_mix": nota_mix,
         "mostrar_rangos": bool(store.ajustes.get("mostrar_rangos_fechas", False)),
+        "control": {k: store.ajustes.get(f"doc_{k}", "") for k in ("codigo", "version", "revision", "vigencia")},
     }
 
 
@@ -189,6 +190,14 @@ def _rango(r):
         return ""
     a, b = r
     return _fmt_fecha(a) if a == b else f"{_fmt_fecha(a)} – {_fmt_fecha(b)}"
+
+
+def texto_control(m):
+    """Código / versión / revisión / vigencia del formato (control documental). Vacío = no se imprime."""
+    c = m.get("control") or {}
+    partes = [("Doc. code", c.get("codigo")), ("Version", c.get("version")), ("Rev.", c.get("revision")),
+              ("Effective", c.get("vigencia"))]
+    return " · ".join(f"{e}: {v}" for e, v in partes if str(v or "").strip())
 
 
 def datos_banda(m):
@@ -391,7 +400,12 @@ def generar_pdf(m, ruta):
             self.setFont(F, 7.5)
             self.setFillColor(gris)
             izq = "Continues on next page" if n < total else "End of certificate"
-            self.drawString(M, 0.45 * inch, _txt_seguro(izq))
+            control = texto_control(m)
+            if control:
+                self.drawString(M, 0.45 * inch, _txt_seguro(control))
+                self.drawCentredString(W / 2, 0.30 * inch, _txt_seguro(izq))
+            else:
+                self.drawString(M, 0.45 * inch, _txt_seguro(izq))
             self.drawRightString(W - M, 0.45 * inch, _txt_seguro(f"{ref + ' · ' if ref else ''}Page {n} of {total}"))
             if n > 1:
                 # encabezado compacto de continuación
@@ -738,7 +752,15 @@ def generar_docx(m, ruta):
                 r.text = txt
 
     def pie(footer):
-        p = footer.paragraphs[0]
+        control = texto_control(m)
+        if control:
+            pc = footer.paragraphs[0]
+            rc = pc.add_run(control)
+            rc.font.size = Pt(7.5)
+            rc.font.color.rgb = gris
+            p = footer.add_paragraph()
+        else:
+            p = footer.paragraphs[0]
         p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
         r = p.add_run(f"{ref + ' · ' if ref else ''}Page ")
         r.font.size = Pt(7.5)

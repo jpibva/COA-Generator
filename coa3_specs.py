@@ -89,7 +89,9 @@ AJUSTES_DEFAULT = {
     "carpeta_fichas": r"G:\Mi unidad\3. Proyectos\COAS SPECS",
     "carpeta_salida": r"G:\Mi unidad\1. CoAs\1. EXPORTACIÓN",
     "carpeta_por_cliente": {},
-    "mostrar_rangos_fechas": False,   # Production / Best before en el recuadro del producto
+    "mostrar_rangos_fechas": False,
+    # Control documental del formato COA (lo asigna Control Documental; vacío = no se imprime)
+    "doc_codigo": "", "doc_version": "", "doc_revision": "", "doc_vigencia": "",   # Production / Best before en el recuadro del producto
     "color_principal": "16324F",
     "color_suave": "EEF3F8",
     "formato_word": True,

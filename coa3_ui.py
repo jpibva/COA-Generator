@@ -1217,6 +1217,17 @@ class AjustesDialog(tk.Toplevel):
             if tipo:
                 ttk.Button(g, text="…", width=3, command=lambda k=k, t=tipo: self._buscar(k, t)).grid(
                     row=i, column=2, padx=3)
+        dc = ttk.LabelFrame(self, text=" Control documental del formato (se imprime en el pie de cada página) ")
+        dc.pack(fill=tk.X, padx=12, pady=4)
+        self.v_doc = {}
+        for i, (k, etq) in enumerate((("codigo", "Código"), ("version", "Versión"), ("revision", "Revisión"),
+                                       ("vigencia", "Vigencia"))):
+            ttk.Label(dc, text=etq).grid(row=0, column=i * 2, sticky=tk.E, padx=(8, 3), pady=4)
+            v = tk.StringVar(value=a.get(f"doc_{k}", ""))
+            ttk.Entry(dc, textvariable=v, width=14).grid(row=0, column=i * 2 + 1, sticky=tk.W, pady=4)
+            self.v_doc[k] = v
+        ttk.Label(dc, text="Déjalos vacíos hasta que Control Documental los asigne; vacíos no se imprimen.",
+                  foreground="gray").grid(row=1, column=0, columnspan=8, sticky=tk.W, padx=8, pady=(0, 4))
         self.v_rangos = tk.BooleanVar(value=bool(a.get("mostrar_rangos_fechas", False)))
         ttk.Checkbutton(self, text="Mostrar 'Production' y 'Best before' en el recuadro del producto "
                                    "(las fechas siempre van en el detalle de lotes)",
@@ -1248,7 +1259,7 @@ class AjustesDialog(tk.Toplevel):
         bb.pack(fill=tk.X, padx=12, pady=8)
         ttk.Button(bb, text="Guardar", command=self._guardar).pack(side=tk.RIGHT)
         ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
-        _centrar(self, parent, 900, 640)
+        _centrar(self, parent, 900, 720)
 
     def _color(self, var, muestra):
         from tkinter import colorchooser
@@ -1306,6 +1317,8 @@ class AjustesDialog(tk.Toplevel):
         for k, v in self.v.items():
             self.store.ajustes[k] = v.get().strip()
         self.store.ajustes["mostrar_rangos_fechas"] = self.v_rangos.get()
+        for k, v in self.v_doc.items():
+            self.store.ajustes[f"doc_{k}"] = v.get().strip()
         for k, v in self.colores.items():
             val = v.get().strip().lstrip("#").upper()
             if re.fullmatch(r"[0-9A-F]{6}", val):
