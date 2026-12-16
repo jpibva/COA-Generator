@@ -232,6 +232,8 @@ CORTOS = {
 
 
 def encabezado_col(c):
+    if c.get("titulo"):
+        return c["titulo"]
     nombre = c["nombre"]
     if "coagulase" in nombre.lower():
         return "Coag.+ staph."

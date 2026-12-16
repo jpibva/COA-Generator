@@ -56,6 +56,8 @@ class TabCOANuevo(ttk.Frame):
         self.calidad = {}            # producto -> {"filas": [...], "brix": {}, "ph": {}, "nota_mix": bool}
         self.micro = {}              # producto -> {lote: {clave: valor}}
         self.extras = []             # [(etiqueta, valor)] campos adicionales del embarque
+        self.opciones = {}           # producto -> pesticidas / organoléptico / micro (OpcionesDialog)
+        self.sin_ficha = set()       # productos que se hacen sin ficha (COA manual)
         self.vars_emb = {}
         instalar_copiar_pegar(root)
         self._build()
@@ -94,7 +96,8 @@ class TabCOANuevo(ttk.Frame):
         ttk.Button(acc, text="🗂 Lotes…", command=self.editar_lotes).pack(side=tk.LEFT, padx=3)
         ttk.Button(acc, text="📝 Calidad…", command=self.abrir_calidad).pack(side=tk.LEFT)
         ttk.Button(acc, text="🔬 Formato…", command=self.elegir_formato).pack(side=tk.LEFT, padx=3)
-        ttk.Button(acc, text="🧫 Microbiología…", command=self.abrir_micro).pack(side=tk.LEFT)
+        ttk.Button(acc, text="🧫 Micro…", command=self.abrir_micro).pack(side=tk.LEFT)
+        ttk.Button(acc, text="⚙ Opciones COA…", command=self.abrir_opciones).pack(side=tk.LEFT, padx=3)
         ttk.Button(acc, text="➕ Producto", command=self.agregar_producto).pack(side=tk.LEFT, padx=(12, 3))
         ttk.Button(acc, text="🗑", width=3, command=self.quitar_producto).pack(side=tk.LEFT)
         cols = ("producto", "lotes", "cajas", "ficha", "formato", "calidad", "micro")
@@ -139,6 +142,7 @@ class TabCOANuevo(ttk.Frame):
     def _limpiar(self):
         self.productos, self.lotes, self.formatos = [], {}, {}
         self.calidad, self.micro, self.extras = {}, {}, []
+        self.opciones, self.sin_ficha = {}, set()
         self._extras_btn()
 
     def cargar_pl_ruta(self, path):
@@ -205,8 +209,9 @@ class TabCOANuevo(ttk.Frame):
         p = self._producto_sel()
         if p and messagebox.askyesno("Quitar", f"¿Quitar '{p}' de esta pestaña?", parent=self):
             self.productos.remove(p)
-            for d in (self.lotes, self.formatos, self.calidad, self.micro):
+            for d in (self.lotes, self.formatos, self.calidad, self.micro, self.opciones):
                 d.pop(p, None)
+            self.sin_ficha.discard(p)
             self.tree.selection_remove(self.tree.selection())
             self._refrescar()
 
@@ -238,7 +243,8 @@ class TabCOANuevo(ttk.Frame):
             cajas = sum(l["cajas"] for l in self.lotes.get(p, []))
             cal = "✔" if self.calidad.get(p) else "—"
             mic = "✔" if self.micro.get(p) else "—"
-            fic = f"{f['codigo']} · {f.get('producto', '')[:30]}" if f else "⚠ elegir ficha"
+            fic = (f"{f['codigo']} · {f.get('producto', '')[:30]}" if f else
+                   "Sin ficha (manual)" if p in self.sin_ficha else "⚠ elegir ficha")
             self.tree.insert("", tk.END, iid=str(i), values=(p, len(self.lotes.get(p, [])), D._miles(cajas), fic,
                                                             self.formatos.get(p, ""), cal, mic))
         if sel and self.tree.exists(sel[0]):
@@ -264,11 +270,16 @@ class TabCOANuevo(ttk.Frame):
         if not self.store.fichas:
             messagebox.showwarning("Fichas", "Primero carga las fichas técnicas (📚 Fichas).", parent=self)
             return
-        dlg = SelectorFicha(self, self.store, self._cliente(), p)
+        dlg = SelectorFicha(self, self.store, self._cliente(), p, permitir_sin_ficha=True)
         self.wait_window(dlg)
         if dlg.codigo:
             self.store.asignar(p, dlg.codigo)
+            self.sin_ficha.discard(p)
             self.calidad.pop(p, None)
+            self._refrescar()
+        elif dlg.sin_ficha:
+            self.store.quitar(S.clave_producto(p))
+            self.sin_ficha.add(p)
             self._refrescar()
 
     def elegir_formato(self):
@@ -298,14 +309,25 @@ class TabCOANuevo(ttk.Frame):
         if not p:
             return
         f = self.store.ficha_de(p)
-        if not f:
-            messagebox.showinfo("Calidad", "Primero elige la ficha técnica del producto.", parent=self)
+        if not f and p not in self.sin_ficha:
+            messagebox.showinfo("Calidad", "Primero elige la ficha técnica del producto (o 'Sin ficha').",
+                                parent=self)
             return
         dlg = CalidadDialog(self, self.store, f, p, self.calidad.get(p))
         self.wait_window(dlg)
         if dlg.resultado:
             self.calidad[p] = dlg.resultado
             self._refrescar()
+
+    def abrir_opciones(self):
+        p = self._producto_sel()
+        if not p:
+            return
+        dlg = OpcionesDialog(self, self.store, self._cliente(), p, self.store.ficha_de(p), self.formatos.get(p, ""),
+                             self.opciones.get(p))
+        self.wait_window(dlg)
+        if dlg.resultado:
+            self.opciones[p] = dlg.resultado
 
     def abrir_micro(self):
         if not self.productos:
@@ -364,7 +386,7 @@ class TabCOANuevo(ttk.Frame):
         if not (self.var_pdf.get() or self.var_docx.get()):
             messagebox.showinfo("Generar", "Marca PDF, Word o ambos.", parent=self)
             return
-        sin_ficha = [p for p in self.productos if not self.store.ficha_de(p)]
+        sin_ficha = [p for p in self.productos if not self.store.ficha_de(p) and p not in self.sin_ficha]
         if sin_ficha:
             messagebox.showwarning("Generar", "Falta elegir la ficha de:\n• " + "\n• ".join(sin_ficha), parent=self)
             return
@@ -415,6 +437,7 @@ class TabCOANuevo(ttk.Frame):
                     calidad=cal["filas"], brix=cal["brix"], ph=cal["ph"],
                     coa_no=f"COA-{emb_corto}-{i:02d}", fecha_emision=fecha, extras=self.extras,
                     nota_mix=cal.get("nota_mix", False))
+                aplicar_opciones(m, self.opciones.get(p))
                 nombre = _limpio(" ".join(x for x in ("COA", info["embarque"], p) if x))
                 if self.var_pdf.get():
                     hechos.append(D.generar_pdf(m, os.path.join(destino, nombre + ".pdf")))
@@ -464,6 +487,35 @@ class TabCOANuevo(ttk.Frame):
         self._refrescar()
         if self.store.fichas and "No hay fichas" in str(self.lbl_estado.cget("text")):
             self.lbl_estado.configure(text="")
+
+
+def aplicar_opciones(m, op):
+    """Aplica al modelo lo elegido en 'Opciones COA' (pesticidas, organoléptico, specs micro)."""
+    if not op:
+        return m
+    pe = op.get("pesticidas", {})
+    if pe:
+        m["pesticidas"] = pe.get("texto", "") if pe.get("incluir", True) else ""
+    if "organoleptico" in op:
+        m["organoleptico"] = [x for x in op["organoleptico"] if x[0]]
+    mic = op.get("micro", {})
+    if mic:
+        cols = []
+        for c in m["micro_cols"]:
+            o = mic.get(c["clave"])
+            if o is None:
+                cols.append(c)
+                continue
+            if not o.get("incluir", True):
+                continue
+            c = dict(c)
+            if o.get("titulo"):
+                c["titulo"] = o["titulo"]
+            if o.get("spec") is not None and o.get("spec") != c["spec"]:
+                c["spec"], c["origen"] = o["spec"], "Editado en el COA"
+            cols.append(c)
+        m["micro_cols"] = cols
+    return m
 
 
 def _subcarpeta_cliente(raiz, cliente):
@@ -781,9 +833,10 @@ class ExtrasDialog(tk.Toplevel):
 # =====================================================================
 
 class SelectorFicha(tk.Toplevel):
-    def __init__(self, parent, store, cliente, producto):
+    def __init__(self, parent, store, cliente, producto, permitir_sin_ficha=False):
         super().__init__(parent)
         self.title("Elegir ficha técnica")
+        self.sin_ficha = False
         self.transient(parent)
         self.grab_set()
         self.store, self.cliente, self.producto = store, cliente, producto
@@ -814,6 +867,8 @@ class SelectorFicha(tk.Toplevel):
         bb.pack(fill=tk.X, padx=12, pady=8)
         ttk.Button(bb, text="Usar esta ficha", command=self._ok).pack(side=tk.RIGHT)
         ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
+        if permitir_sin_ficha:
+            ttk.Button(bb, text="Sin ficha (todo manual)", command=self._ninguna).pack(side=tk.LEFT)
         self._sugeridas = store.sugerir(cliente, producto, limite=60)
         self._llenar()
         _centrar(self, parent, 860, 600)
@@ -854,25 +909,29 @@ class SelectorFicha(tk.Toplevel):
             self.codigo = sel[0]
             self.destroy()
 
+    def _ninguna(self):
+        self.sin_ficha = True
+        self.destroy()
+
 
 # =====================================================================
 # CALIDAD (defectos promedio, Brix, pH)
 # =====================================================================
 
 class CalidadDialog(tk.Toplevel):
+    """Parámetros de calidad: todo editable (nombre, límite, resultado), se pueden quitar y agregar filas."""
+
     def __init__(self, parent, store, ficha, producto, previo=None):
         super().__init__(parent)
-        self.title("Calidad — promedio de todos los lotes")
+        self.title("Calidad")
         self.transient(parent)
         self.grab_set()
         self.store, self.ficha, self.producto = store, ficha, producto
         self.resultado = None
+        self.nota_mix = bool((previo or {}).get("nota_mix"))
         ttk.Label(self, text=producto, font=("Helvetica", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(10, 0))
-        ttk.Label(self, text=f"Ficha {ficha['codigo']} · {ficha.get('producto', '')}. "
-                             "Los límites vienen de la ficha; si corriges uno, queda guardado para esa ficha. "
-                             "Los parámetros sin resultado no se imprimen. En mezclas, el límite es el promedio "
-                             "de los ingredientes (el detalle por fruta queda en el Excel).",
-                  foreground="gray", wraplength=760).pack(anchor=tk.W, padx=12, pady=(0, 6))
+        self.lbl_ficha = ttk.Label(self, foreground="gray", wraplength=820)
+        self.lbl_ficha.pack(anchor=tk.W, padx=12, pady=(0, 6))
         cont = ttk.Frame(self)
         cont.pack(fill=tk.BOTH, expand=True, padx=12)
         canvas = tk.Canvas(cont, highlightthickness=0)
@@ -886,68 +945,242 @@ class CalidadDialog(tk.Toplevel):
         for i, t in enumerate(("Parámetro", "Límite", "Resultado")):
             ttk.Label(self.sf, text=t, font=("Helvetica", 9, "bold")).grid(row=0, column=i, sticky=tk.W, padx=4)
         self.filas = []
-        prev = {f["parametro"]: f for f in (previo or {}).get("filas", [])}
-        brix_prev = (previo or {}).get("brix", {})
-        ph_prev = (previo or {}).get("ph", {})
-        self._fila("°Brix", brix_prev.get("limite", ficha.get("brix", "")), brix_prev.get("resultado", ""), fijo=True)
-        self._fila("pH", ph_prev.get("limite", ficha.get("ph", "")), ph_prev.get("resultado", ""), fijo=True)
-        editados = ficha.get("limites_editados", {})
-        self.nota_mix = False
-        for d in S.defectos_para_coa(ficha):
-            pv = prev.get(d["parametro"], {})
-            lim = editados.get(d["parametro"], d["limite"])
-            lim_prom, se_prom = S.promedio_limite(lim)
-            if se_prom:
-                self.nota_mix = True
-            self._fila(d["parametro"], pv.get("limite", lim_prom), pv.get("resultado", ""), orig=lim)
-        for nombre, pv in prev.items():
-            if not any(f[0].get() == nombre for f in self.filas):
-                self._fila(nombre, pv.get("limite", ""), pv.get("resultado", ""))
+        self._fila_n = 0
+        if previo and previo.get("orden"):
+            for f in previo["orden"]:
+                self._fila(f["parametro"], f.get("limite", ""), f.get("resultado", ""), orig=f.get("orig"))
+        elif ficha:
+            self._cargar_ficha(ficha)
+        else:
+            for n in ("°Brix", "pH", "Color variation", "Foreign matter"):
+                self._fila(n, "", "")
+        self._texto_ficha()
         bb = ttk.Frame(self)
         bb.pack(fill=tk.X, padx=12, pady=8)
-        ttk.Button(bb, text="+ Agregar parámetro", command=lambda: self._fila("", "", "")).pack(side=tk.LEFT)
-        ttk.Button(bb, text="Rellenar vacíos con 0.00 %", command=self._ceros).pack(side=tk.LEFT, padx=6)
+        ttk.Button(bb, text="+ Parámetro", command=lambda: self._fila("", "", "")).pack(side=tk.LEFT)
+        ttk.Button(bb, text="📚 Cargar estándar de una ficha…", command=self._elegir_ficha).pack(side=tk.LEFT, padx=6)
+        ttk.Button(bb, text="Vacíos = 0.00 %", command=self._ceros).pack(side=tk.LEFT)
         ttk.Button(bb, text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
         ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
-        _centrar(self, parent, 900, 600)
-        self.after(100, lambda: register_arrow_nav([f[2] for f in self.filas]) if self.filas else None)
+        _centrar(self, parent, 920, 620)
+        self.after(100, self._nav)
 
-    def _fila(self, nombre, limite, resultado, fijo=False, orig=None):
-        r = len(self.filas) + 1
+    def _texto_ficha(self):
+        if self.ficha:
+            t = (f"Estándar: ficha {self.ficha['codigo']} · {self.ficha.get('producto', '')}. Todo es editable: "
+                 "cambia nombres o límites, quita filas con ✕ o agrega las que necesites. Las filas sin resultado "
+                 "no se imprimen. En mezclas el límite es el promedio de los ingredientes.")
+        else:
+            t = ("Sin ficha asignada: escribe los parámetros a mano o carga el estándar de una ficha. "
+                 "Las filas sin resultado no se imprimen.")
+        self.lbl_ficha.configure(text=t)
+
+    def _nav(self):
+        vivos = [f["er"] for f in self.filas if not f["borrada"]]
+        if vivos:
+            register_arrow_nav(vivos)
+
+    def _cargar_ficha(self, ficha):
+        self.nota_mix = False
+        editados = ficha.get("limites_editados", {})
+        self._fila("°Brix", ficha.get("brix", ""), "")
+        self._fila("pH", ficha.get("ph", ""), "")
+        for d in S.defectos_para_coa(ficha):
+            lim = editados.get(d["parametro"], d["limite"])
+            lim_prom, se_prom = S.promedio_limite(lim)
+            self.nota_mix = self.nota_mix or se_prom
+            self._fila(d["parametro"], lim_prom, "", orig=lim)
+
+    def _elegir_ficha(self):
+        dlg = SelectorFicha(self, self.store, "", self.producto)
+        self.wait_window(dlg)
+        if not dlg.codigo:
+            return
+        ficha = self.store.fichas.get(dlg.codigo)
+        if not ficha:
+            return
+        hay = any(not f["borrada"] and f["vr"].get().strip() for f in self.filas)
+        if hay and not messagebox.askyesno("Calidad", "Se reemplazarán las filas actuales. ¿Continuar?", parent=self):
+            return
+        for f in self.filas:
+            self._borrar(f)
+        self.ficha = ficha
+        self._cargar_ficha(ficha)
+        self._texto_ficha()
+        self._nav()
+
+    def _fila(self, nombre, limite, resultado, orig=None):
+        self._fila_n += 1
+        r = self._fila_n
         vn, vl, vr = tk.StringVar(value=nombre), tk.StringVar(value=limite), tk.StringVar(value=resultado)
-        en = ttk.Entry(self.sf, textvariable=vn, width=26, state="readonly" if fijo else "normal")
+        en = ttk.Entry(self.sf, textvariable=vn, width=26)
         en.grid(row=r, column=0, padx=4, pady=2, sticky=tk.W)
-        ttk.Entry(self.sf, textvariable=vl, width=44).grid(row=r, column=1, padx=4, pady=2, sticky=tk.W)
+        el = ttk.Entry(self.sf, textvariable=vl, width=42)
+        el.grid(row=r, column=1, padx=4, pady=2, sticky=tk.W)
         er = ttk.Entry(self.sf, textvariable=vr, width=14)
         er.grid(row=r, column=2, padx=4, pady=2)
-        self.filas.append((vn, vl, er, vr, fijo, limite if orig is None else orig))
-        if orig is not None and orig != limite and not fijo:
-            ttk.Label(self.sf, text="promedio", foreground="#16324F").grid(row=r, column=3, sticky=tk.W)
+        fila = {"vn": vn, "vl": vl, "vr": vr, "er": er, "orig": orig if orig is not None else limite,
+                "borrada": False, "widgets": [en, el, er]}
+        bx = ttk.Button(self.sf, text="✕", width=2, command=lambda f=fila: (self._borrar(f), self._nav()))
+        bx.grid(row=r, column=3, padx=2)
+        fila["widgets"].append(bx)
+        if orig is not None and orig != limite:
+            lb = ttk.Label(self.sf, text="promedio", foreground="#16324F")
+            lb.grid(row=r, column=4, sticky=tk.W)
+            fila["widgets"].append(lb)
+        self.filas.append(fila)
+        return fila
+
+    def _borrar(self, fila):
+        fila["borrada"] = True
+        for w in fila["widgets"]:
+            w.grid_forget()
 
     def _ceros(self):
-        for vn, vl, er, vr, fijo, _ in self.filas:
-            if not fijo and not vr.get().strip() and vn.get().strip():
-                vr.set("0.00 %")
+        for f in self.filas:
+            n = f["vn"].get().strip()
+            if not f["borrada"] and n and n not in ("°Brix", "pH") and not f["vr"].get().strip():
+                f["vr"].set("0.00 %")
 
     def _ok(self):
-        filas, brix, ph = [], {}, {}
-        editados = dict(self.ficha.get("limites_editados", {}))
-        for vn, vl, er, vr, fijo, lim_orig in self.filas:
-            n, l, r = vn.get().strip(), vl.get().strip(), vr.get().strip()
-            if n == "°Brix":
+        filas, brix, ph, orden = [], {}, {}, []
+        editados = dict((self.ficha or {}).get("limites_editados", {}))
+        nombres_ficha = {d["parametro"] for d in S.defectos_para_coa(self.ficha)} if self.ficha else set()
+        for f in self.filas:
+            if f["borrada"]:
+                continue
+            n, l, r = f["vn"].get().strip(), f["vl"].get().strip(), f["vr"].get().strip()
+            if not n:
+                continue
+            orden.append({"parametro": n, "limite": l, "resultado": r, "orig": f["orig"]})
+            if n.lower() in ("°brix", "brix"):
                 brix = {"limite": l, "resultado": r}
-            elif n == "pH":
+            elif n.lower() == "ph":
                 ph = {"limite": l, "resultado": r}
-            elif n:
+            else:
                 filas.append({"parametro": n, "limite": l, "resultado": r})
-                if l != lim_orig and l != S.promedio_limite(lim_orig)[0]:
+                orig = f["orig"] or ""
+                if (n in nombres_ficha and l != orig and l != S.promedio_limite(orig)[0]):
                     editados[n] = l
-        if editados != self.ficha.get("limites_editados", {}):
+        if self.ficha and editados != self.ficha.get("limites_editados", {}):
             self.ficha["limites_editados"] = editados
             aviso = self.store.guardar_db()
             if aviso:
                 messagebox.showwarning("Base de fichas", aviso, parent=self)
-        self.resultado = {"filas": filas, "brix": brix, "ph": ph, "nota_mix": self.nota_mix}
+        self.resultado = {"filas": filas, "brix": brix, "ph": ph, "nota_mix": self.nota_mix, "orden": orden}
+        self.destroy()
+
+
+# =====================================================================
+# OPCIONES DEL COA (pesticidas, orgánico/convencional, organoléptico, micro)
+# =====================================================================
+
+class OpcionesDialog(tk.Toplevel):
+    def __init__(self, parent, store, cliente, producto, ficha, formato_nombre, previo=None):
+        super().__init__(parent)
+        self.title("Opciones del COA")
+        self.transient(parent)
+        self.grab_set()
+        self.store = store
+        self.resultado = None
+        prev = previo or {}
+        r = store.reglas
+        ttk.Label(self, text=producto, font=("Helvetica", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(10, 4))
+        nb = ttk.Notebook(self)
+        nb.pack(fill=tk.BOTH, expand=True, padx=12, pady=4)
+
+        # --- pesticidas
+        fp = ttk.Frame(nb)
+        nb.add(fp, text="  Pesticidas  ")
+        organico_def = bool(ficha and ficha.get("organico")) or "organic" in S.fold(producto)
+        pp = prev.get("pesticidas", {})
+        self.v_incluir = tk.BooleanVar(value=pp.get("incluir", True))
+        self.v_tipo = tk.StringVar(value=pp.get("tipo") or ("free" if store.texto_pesticidas(cliente, ficha, producto)
+                                                            == r.get("texto_pesticidas_free") else "mrl"))
+        self.v_texto = tk.StringVar(value=pp.get("texto") or (r.get("texto_pesticidas_free") if self.v_tipo.get() == "free"
+                                                             else r.get("texto_pesticidas_mrl")))
+        ttk.Checkbutton(fp, text="Incluir declaración de pesticidas en el COA", variable=self.v_incluir).pack(
+            anchor=tk.W, padx=10, pady=(12, 6))
+        ttk.Radiobutton(fp, text="Convencional (cumple LMR del mercado de destino)", value="mrl", variable=self.v_tipo,
+                        command=self._tipo).pack(anchor=tk.W, padx=24)
+        ttk.Radiobutton(fp, text="Orgánico (libre de residuos químicos)", value="free", variable=self.v_tipo,
+                        command=self._tipo).pack(anchor=tk.W, padx=24)
+        ttk.Label(fp, text="Texto que se imprime (editable):").pack(anchor=tk.W, padx=10, pady=(10, 2))
+        ttk.Entry(fp, textvariable=self.v_texto, width=95).pack(anchor=tk.W, padx=10)
+        if organico_def:
+            ttk.Label(fp, text="La ficha o el nombre indican producto orgánico.", foreground="gray").pack(
+                anchor=tk.W, padx=10, pady=6)
+
+        # --- organoléptico
+        fo = ttk.Frame(nb)
+        nb.add(fo, text="  Organoléptico  ")
+        self.org_body = ttk.Frame(fo)
+        self.org_body.pack(fill=tk.X, padx=10, pady=10)
+        self.org = []
+        for par, txt in prev.get("organoleptico", r.get("organoleptico", [])):
+            self._fila_org(par, txt)
+        ttk.Button(fo, text="+ Fila", command=lambda: self._fila_org("", "")).pack(anchor=tk.W, padx=10)
+
+        # --- micro
+        fm = ttk.Frame(nb)
+        nb.add(fm, text="  Microbiología (specs)  ")
+        ttk.Label(fm, text=f"Formato: {formato_nombre}. Desmarca para no imprimir un parámetro; puedes cambiar el "
+                           "nombre de la columna y la especificación.", foreground="gray", wraplength=780).pack(
+            anchor=tk.W, padx=10, pady=(8, 4))
+        mb = ttk.Frame(fm)
+        mb.pack(fill=tk.X, padx=10)
+        for i, t in enumerate(("Imprimir", "Columna (nombre)", "Especificación", "Origen")):
+            ttk.Label(mb, text=t, font=("Helvetica", 8, "bold")).grid(row=0, column=i, sticky=tk.W, padx=3)
+        from coa3_specs import clave_std_param
+        fmt = config.get("micro_formats", {}).get(formato_nombre, {})
+        pm = prev.get("micro", {})
+        self.micro = {}
+        for i, p in enumerate(fmt.get("parametros", []), 1):
+            k = clave_std_param(p)
+            spec, origen = store.spec_micro(cliente, ficha, k)
+            pv = pm.get(p["clave"], {})
+            vi = tk.BooleanVar(value=pv.get("incluir", True))
+            vn = tk.StringVar(value=pv.get("titulo") or D.encabezado_col({"nombre": p["nombre"], "clave_std": k,
+                                                                         "spec": spec, "origen": origen}))
+            vs = tk.StringVar(value=pv.get("spec", spec))
+            ttk.Checkbutton(mb, variable=vi).grid(row=i, column=0)
+            ttk.Entry(mb, textvariable=vn, width=22).grid(row=i, column=1, padx=3, pady=1)
+            ttk.Entry(mb, textvariable=vs, width=36).grid(row=i, column=2, padx=3, pady=1)
+            ttk.Label(mb, text=origen[:40], foreground="gray").grid(row=i, column=3, sticky=tk.W, padx=3)
+            self.micro[p["clave"]] = (vi, vn, vs)
+
+        bb = ttk.Frame(self)
+        bb.pack(fill=tk.X, padx=12, pady=8)
+        ttk.Button(bb, text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
+        ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
+        _centrar(self, parent, 860, 520)
+
+    def _tipo(self):
+        r = self.store.reglas
+        self.v_texto.set(r.get("texto_pesticidas_free") if self.v_tipo.get() == "free" else r.get("texto_pesticidas_mrl"))
+
+    def _fila_org(self, par, txt):
+        i = len(self.org)
+        vp, vt = tk.StringVar(value=par), tk.StringVar(value=txt)
+        ep = ttk.Entry(self.org_body, textvariable=vp, width=20)
+        et = ttk.Entry(self.org_body, textvariable=vt, width=62)
+        ep.grid(row=i, column=0, padx=2, pady=1)
+        et.grid(row=i, column=1, padx=2, pady=1)
+        item = [vp, vt, False]
+        bx = ttk.Button(self.org_body, text="✕", width=2)
+        bx.grid(row=i, column=2)
+        bx.configure(command=lambda: (item.__setitem__(2, True), ep.grid_forget(), et.grid_forget(), bx.grid_forget()))
+        self.org.append(item)
+
+    def _ok(self):
+        self.resultado = {
+            "pesticidas": {"incluir": self.v_incluir.get(), "tipo": self.v_tipo.get(),
+                           "texto": self.v_texto.get().strip()},
+            "organoleptico": [[p.get().strip(), t.get().strip()] for p, t, borrada in self.org
+                              if not borrada and p.get().strip()],
+            "micro": {k: {"incluir": vi.get(), "titulo": vn.get().strip(), "spec": vs.get().strip()}
+                      for k, (vi, vn, vs) in self.micro.items()},
+        }
         self.destroy()
 
 
