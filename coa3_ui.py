@@ -1217,6 +1217,10 @@ class AjustesDialog(tk.Toplevel):
             if tipo:
                 ttk.Button(g, text="…", width=3, command=lambda k=k, t=tipo: self._buscar(k, t)).grid(
                     row=i, column=2, padx=3)
+        self.v_rangos = tk.BooleanVar(value=bool(a.get("mostrar_rangos_fechas", False)))
+        ttk.Checkbutton(self, text="Mostrar 'Production' y 'Best before' en el recuadro del producto "
+                                   "(las fechas siempre van en el detalle de lotes)",
+                        variable=self.v_rangos).pack(anchor=tk.W, padx=14, pady=(0, 4))
         cf = ttk.LabelFrame(self, text=" Colores del documento ")
         cf.pack(fill=tk.X, padx=12, pady=4)
         self.colores = {}
@@ -1301,6 +1305,7 @@ class AjustesDialog(tk.Toplevel):
     def _guardar(self):
         for k, v in self.v.items():
             self.store.ajustes[k] = v.get().strip()
+        self.store.ajustes["mostrar_rangos_fechas"] = self.v_rangos.get()
         for k, v in self.colores.items():
             val = v.get().strip().lstrip("#").upper()
             if re.fullmatch(r"[0-9A-F]{6}", val):

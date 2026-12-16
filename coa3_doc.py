@@ -180,6 +180,7 @@ def construir_modelo(*, store, info, producto, lotes, ficha, formato_nombre, for
         "color1": (store.ajustes.get("color_principal") or AZUL).lstrip("#").upper(),
         "color2": (store.ajustes.get("color_suave") or CLARO).lstrip("#").upper(),
         "nota_mix": nota_mix,
+        "mostrar_rangos": bool(store.ajustes.get("mostrar_rangos_fechas", False)),
     }
 
 
@@ -203,9 +204,9 @@ def datos_banda(m):
         ("Net / gross weight" if m["bruto"] else "Net weight",
          (f"{_miles(m['neto'])} / {_miles(m['bruto'])} kg" if m["bruto"] else f"{_miles(m['neto'])} kg")
          if m["neto"] else ""),
-        ("Production", _rango(m["rango_prod"])),
-        ("Best before", _rango(m["rango_venc"])),
     ]
+    if m.get("mostrar_rangos"):   # por defecto no: las fechas ya están en el detalle de lotes
+        pares += [("Production", _rango(m["rango_prod"])), ("Best before", _rango(m["rango_venc"]))]
     pares += [(e, v) for e, v in m.get("extras", [])]
     return [(e, str(v)) for e, v in pares if str(v or "").strip() and str(e or "").strip()]
 
