@@ -23,6 +23,7 @@ F_SPECS = os.path.join(DIR, "specs_db.json")
 F_MAPEO = os.path.join(DIR, "mapeo_productos.json")
 F_REGLAS = os.path.join(DIR, "reglas.json")
 F_AJUSTES = os.path.join(DIR, "ajustes.json")
+F_EXCEL = os.path.join(DIR, "Base_Fichas.xlsx")   # base maestra editable
 
 PEST_MRL = "Chemical pesticide residues comply with the MRLs of the destination market."
 PEST_FREE = "Product free from chemical residues."
@@ -142,6 +143,19 @@ class Store:
 
     def recargar(self):
         db = _leer(F_SPECS, {"fichas": [], "plantillas": [], "actualizado": ""})
+        self.aviso_excel = ""
+        if os.path.exists(F_EXCEL):
+            mtime = os.path.getmtime(F_EXCEL)
+            if db.get("excel_mtime") != mtime:
+                # El Excel cambió (o es la primera vez): se lee y se deja en caché para abrir rápido
+                try:
+                    fichas, plantillas = leer_excel(F_EXCEL)
+                    db = {"fichas": fichas, "plantillas": plantillas or db.get("plantillas", []),
+                          "actualizado": datetime.fromtimestamp(mtime).strftime("%d-%m-%Y %H:%M"),
+                          "excel_mtime": mtime}
+                    _guardar(F_SPECS, db)
+                except Exception as e:  # Excel abierto/dañado: seguir con la última copia buena
+                    self.aviso_excel = f"No se pudo leer Base_Fichas.xlsx ({e}); se usa la última copia."
         self.fichas = {f["codigo"]: f for f in db.get("fichas", []) if f.get("codigo")}
         self.plantillas = db.get("plantillas", [])
         self.actualizado = db.get("actualizado", "")
@@ -156,10 +170,36 @@ class Store:
         self.ajustes = aj
 
     # ---------------------------------------------------------------- guardar
-    def guardar_db(self):
+    def guardar_db(self, excel=True):
+        """Guarda la base. Con excel=True reescribe también Base_Fichas.xlsx (la base maestra).
+
+        Devuelve "" si todo salió bien o un mensaje si el Excel no se pudo escribir (p. ej. está abierto).
+        """
+        aviso = ""
+        mtime = None
+        for f in self.fichas.values():   # una sola forma: parámetro + límite tal cual se imprime
+            ed = f.pop("limites_editados", {}) or {}
+            if ed or any(d.get("clave") or d.get("fruta") or d.get("detalle") for d in f.get("defectos", [])):
+                f["defectos"] = [{"clave": "", "parametro": d["parametro"], "parametro_original": d["parametro"],
+                                  "fruta": "", "detalle": "", "limite": ed.get(d["parametro"], d["limite"])}
+                                 for d in defectos_para_coa(f)]
+                for nombre, lim in ed.items():
+                    if not any(d["parametro"] == nombre for d in f["defectos"]):
+                        f["defectos"].append({"clave": "", "parametro": nombre, "parametro_original": nombre,
+                                              "fruta": "", "detalle": "", "limite": lim})
+        if excel:
+            try:
+                exportar_excel(self.fichas.values(), self.plantillas, F_EXCEL)
+                mtime = os.path.getmtime(F_EXCEL)
+            except PermissionError:
+                aviso = "Base_Fichas.xlsx está abierto: el cambio quedó guardado, pero ciérralo para que se escriba."
+            except Exception as e:
+                aviso = f"No se pudo escribir Base_Fichas.xlsx: {e}"
         _guardar(F_SPECS, {"fichas": sorted(self.fichas.values(), key=lambda f: f["codigo"]),
                            "plantillas": self.plantillas,
-                           "actualizado": self.actualizado})
+                           "actualizado": self.actualizado,
+                           "excel_mtime": mtime if mtime else _leer(F_SPECS, {}).get("excel_mtime")})
+        return aviso
 
     def guardar_mapeo(self):
         _guardar(F_MAPEO, self.mapeo)
@@ -285,8 +325,11 @@ class Store:
         return ruta_img(self.ajustes.get("logo_img", ""))
 
     # ---------------------------------------------------------------- actualizar fichas
-    def actualizar_desde_carpeta(self, carpeta, progreso=None, cancelar=None):
-        """Lee los PDF vigentes de la carpeta (ignora obsoletos/word/proveedores)."""
+    def actualizar_desde_carpeta(self, carpeta, progreso=None, cancelar=None, solo_nuevas=True):
+        """Lee los PDF vigentes de la carpeta (ignora obsoletos/word/proveedores).
+
+        solo_nuevas=True: lee solo las fichas cuyo código no está en la base (segundos, no minutos).
+        """
         from pathlib import Path
 
         from coa_fichas import CODIGO, leer_ficha
@@ -296,6 +339,8 @@ class Store:
         rutas = [p for p in raiz.rglob("*.pdf")
                  if not p.name.startswith("~$") and not excl.search(str(p.relative_to(raiz)))
                  and CODIGO.search(p.name)]
+        if solo_nuevas:
+            rutas = [p for p in rutas if CODIGO.search(p.name).group(1).upper() not in self.fichas]
         nuevas = {}
         for i, p in enumerate(rutas, 1):
             if cancelar and cancelar():
@@ -306,10 +351,12 @@ class Store:
             if f.get("codigo") and not f.get("error"):
                 completar_ficha(f, p)
                 nuevas[f["codigo"]] = f
+        for f in nuevas.values():
+            f["defectos"] = [dict(d, clave="", fruta="", detalle="") for d in defectos_para_coa(f)]
         self.fichas.update(nuevas)
         self.actualizado = datetime.now().strftime("%d-%m-%Y %H:%M")
-        self.guardar_db()
-        return len(nuevas)
+        self.ultimo_aviso = self.guardar_db()
+        return sorted(nuevas)
 
 
 # ---------------------------------------------------------------- utilidades de fichas
@@ -428,3 +475,140 @@ def plantillas_desde_carpeta(carpeta):
                 micro.setdefault(clave, m["spec"])
         out.append({"cliente": p.cliente, "producto": p.producto, "organico": p.organico, "micro": micro})
     return out
+
+
+# ---------------------------------------------------------------- Excel maestro
+HOJA_INFO = [
+    "BASE DE FICHAS TÉCNICAS — COA nuevo",
+    "",
+    "Este Excel es la base maestra: el programa lo lee al iniciar (solo si cambió) y lo usa para todos los COA.",
+    "Puedes corregir límites, agregar fichas o parámetros directamente aquí. Guarda y cierra antes de usar el programa.",
+    "",
+    "Hoja Fichas: una fila por ficha (Código único). Orgánico: Sí / No.",
+    "Hoja Defectos: una fila por parámetro. El Orden define cómo aparecen en el COA. Límite = texto tal cual se imprime.",
+    "Hoja Micro: Clave = nombre estándar (tpc, coliforms, ecoli, saureus, yeast, mold, yeast_mold, salmonella,",
+    "            listeria, listeria_mono, hepa, noro, stec). Especificación = texto de la ficha.",
+    "Hoja Plantillas_Micro: specs de las plantillas antiguas; solo se usan si la ficha no trae el parámetro.",
+    "",
+    "Para fichas nuevas: deja el PDF en la carpeta de fichas y usa 'Agregar fichas nuevas' en el programa,",
+    "o escribe las filas a mano aquí.",
+]
+
+
+def exportar_excel(fichas, plantillas, ruta):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    wb = Workbook()
+    info = wb.active
+    info.title = "Leeme"
+    for i, linea in enumerate(HOJA_INFO, 1):
+        info.cell(row=i, column=1, value=linea).font = Font(bold=(i == 1), size=12 if i == 1 else 10)
+    info.column_dimensions["A"].width = 120
+    hojas = {
+        "Fichas": ["Código", "Producto", "Carpeta / marca", "Orgánico", "Revisión", "Brix", "pH", "Archivo PDF"],
+        "Defectos": ["Código", "Orden", "Parámetro", "Límite"],
+        "Micro": ["Código", "Clave", "Parámetro", "Especificación"],
+        "Plantillas_Micro": ["Cliente", "Producto", "Orgánico", "Clave", "Especificación"],
+    }
+    ws = {}
+    for nombre, cab in hojas.items():
+        w = wb.create_sheet(nombre)
+        w.append(cab)
+        ws[nombre] = w
+    for f in sorted(fichas, key=lambda x: x["codigo"]):
+        carpeta = re.split(r"[\\/]", f.get("archivo", ""))[0]
+        ws["Fichas"].append([f["codigo"], f.get("producto", ""), f.get("marca") or carpeta,
+                             "Sí" if f.get("organico") else "No", f.get("revision", ""), f.get("brix", ""),
+                             f.get("ph", ""), f.get("archivo", "")])
+        editados = f.get("limites_editados", {})
+        for i, d in enumerate(defectos_para_coa(f), 1):
+            ws["Defectos"].append([f["codigo"], i, d["parametro"], editados.get(d["parametro"], d["limite"])])
+        vistos = set()
+        for m in f.get("micro", []):
+            k = m.get("clave") or ""
+            if (k, m.get("spec")) in vistos:
+                continue
+            vistos.add((k, m.get("spec")))
+            ws["Micro"].append([f["codigo"], k, m.get("parametro") or m.get("parametro_original", ""),
+                                m.get("spec", "")])
+    for p in plantillas or []:
+        for k, v in p.get("micro", {}).items():
+            ws["Plantillas_Micro"].append([p["cliente"], p["producto"], "Sí" if p.get("organico") else "No", k, v])
+    azul = PatternFill("solid", fgColor="16324F")
+    anchos = {"Fichas": [10, 45, 32, 9, 15, 10, 10, 60], "Defectos": [10, 7, 34, 70],
+              "Micro": [10, 14, 30, 45], "Plantillas_Micro": [14, 34, 9, 14, 30]}
+    for nombre, w in ws.items():
+        for c in w[1]:
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = azul
+        w.freeze_panes = "A2"
+        w.auto_filter.ref = w.dimensions
+        for i, a in enumerate(anchos[nombre]):
+            w.column_dimensions[chr(65 + i)].width = a
+        for fila in w.iter_rows(min_row=2):
+            for c in fila:
+                c.alignment = Alignment(vertical="top", wrap_text=nombre == "Defectos")
+    tmp = ruta + ".tmp.xlsx"
+    wb.save(tmp)
+    os.replace(tmp, ruta)
+
+
+def leer_excel(ruta):
+    """Lee Base_Fichas.xlsx -> (lista de fichas, lista de plantillas)."""
+    from openpyxl import load_workbook
+    wb = load_workbook(ruta, read_only=True, data_only=True)
+
+    def filas(nombre):
+        if nombre not in wb.sheetnames:
+            return []
+        it = wb[nombre].iter_rows(values_only=True)
+        next(it, None)
+        return [["" if v is None else str(v).strip() for v in r] for r in it if r and any(v not in (None, "") for v in r)]
+
+    def si(v):
+        return S_SI.match(v or "") is not None
+
+    fichas = {}
+    for r in filas("Fichas"):
+        r += [""] * 8
+        cod = r[0].upper()
+        if not cod:
+            continue
+        fichas[cod] = {"codigo": cod, "producto": r[1], "marca": r[2], "organico": si(r[3]), "revision": r[4],
+                       "brix": r[5], "ph": r[6], "archivo": r[7] or r[2], "defectos": [], "micro": []}
+    defs = sorted((r + [""] * 4 for r in filas("Defectos")), key=lambda r: (r[0], _orden(r[1])))
+    for r in defs:
+        f = fichas.get(r[0].upper())
+        if f and r[2]:
+            f["defectos"].append({"clave": "", "parametro": r[2], "parametro_original": r[2], "fruta": "",
+                                  "detalle": "", "limite": r[3]})
+    for r in filas("Micro"):
+        r += [""] * 4
+        f = fichas.get(r[0].upper())
+        if f and (r[1] or r[2]):
+            clave = r[1]
+            if not clave:
+                from coa_fichas import NOMBRES_MICRO, canon
+                clave = canon(r[2], NOMBRES_MICRO)[0]
+            f["micro"].append({"clave": clave, "parametro": r[2] or clave, "parametro_original": r[2],
+                               "spec": r[3]})
+    plantillas = {}
+    for r in filas("Plantillas_Micro"):
+        r += [""] * 5
+        k = (r[0], r[1], si(r[2]))
+        plantillas.setdefault(k, {"cliente": r[0], "producto": r[1], "organico": si(r[2]), "micro": {}})
+        if r[3]:
+            plantillas[k]["micro"][r[3]] = r[4]
+    wb.close()
+    return list(fichas.values()), list(plantillas.values())
+
+
+S_SI = re.compile(r"^\s*(s[ií]|si|yes|y|x|true|1)\s*$", re.I)
+
+
+def _orden(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 9999

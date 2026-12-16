@@ -121,6 +121,8 @@ class TabCOANuevo(ttk.Frame):
         self.lbl_estado = ttk.Label(bot, text="", foreground="gray")
         self.lbl_estado.pack(side=tk.LEFT, padx=12)
         ttk.Button(bot, text="✅ Generar COA(s)", command=self.generar).pack(side=tk.RIGHT)
+        if getattr(self.store, "aviso_excel", ""):
+            self.lbl_estado.configure(text=self.store.aviso_excel, foreground="#B45309")
         if not self.store.fichas:
             self.lbl_estado.configure(
                 text="No hay fichas cargadas: usa 📚 Fichas técnicas → Actualizar desde carpeta.", foreground="#B45309")
@@ -524,7 +526,9 @@ class CalidadDialog(tk.Toplevel):
                     editados[n] = l
         if editados != self.ficha.get("limites_editados", {}):
             self.ficha["limites_editados"] = editados
-            self.store.guardar_db()
+            aviso = self.store.guardar_db()
+            if aviso:
+                messagebox.showwarning("Base de fichas", aviso, parent=self)
         self.resultado = {"filas": filas, "brix": brix, "ph": ph}
         self.destroy()
 
@@ -706,8 +710,15 @@ class FichasDialog(tk.Toplevel):
         top.pack(fill=tk.X, padx=12, pady=(10, 4))
         self.lbl = ttk.Label(top, text="")
         self.lbl.pack(side=tk.LEFT)
-        ttk.Button(top, text="🔄 Actualizar desde carpeta", command=self._actualizar).pack(side=tk.RIGHT)
-        ttk.Button(top, text="Importar plantillas antiguas…", command=self._plantillas).pack(side=tk.RIGHT, padx=4)
+        bar = ttk.Frame(self)
+        bar.pack(fill=tk.X, padx=12, pady=2)
+        ttk.Button(bar, text="📗 Abrir Excel de fichas", command=self._abrir_excel).pack(side=tk.LEFT)
+        ttk.Button(bar, text="🔄 Recargar Excel", command=self._recargar).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bar, text="➕ Agregar fichas nuevas desde carpeta", command=self._actualizar).pack(side=tk.LEFT)
+        ttk.Button(bar, text="Importar plantillas…", command=self._plantillas).pack(side=tk.LEFT, padx=4)
+        ttk.Label(self, text="La base maestra es COA3\\Base_Fichas.xlsx: puedes corregirla a mano (guárdala y ciérrala "
+                             "antes de generar). Al agregar fichas nuevas solo se leen los PDF cuyo código no está en "
+                             "el Excel.", foreground="gray", wraplength=860).pack(anchor=tk.W, padx=12)
         nb = ttk.Notebook(self)
         nb.pack(fill=tk.BOTH, expand=True, padx=12, pady=6)
         f1, f2 = ttk.Frame(nb), ttk.Frame(nb)
@@ -791,9 +802,29 @@ class FichasDialog(tk.Toplevel):
             return
         tipo, val = e["fin"]
         if tipo == "ok":
-            messagebox.showinfo("Fichas", f"{val} fichas leídas.", parent=self)
+            msg = (f"{len(val)} ficha(s) nueva(s): {', '.join(val[:15])}{'…' if len(val) > 15 else ''}"
+                   if val else "No hay fichas nuevas en la carpeta.")
+            aviso = getattr(self.store, "ultimo_aviso", "")
+            messagebox.showinfo("Fichas", msg + (f"\n\n{aviso}" if aviso else ""), parent=self)
         else:
             messagebox.showerror("Fichas", f"Error: {val}", parent=self)
+        self._llenar()
+
+    def _abrir_excel(self):
+        if not os.path.exists(S.F_EXCEL):
+            aviso = self.store.guardar_db()
+            if aviso:
+                messagebox.showwarning("Excel", aviso, parent=self)
+                return
+        try:
+            os.startfile(S.F_EXCEL)  # type: ignore[attr-defined]
+        except Exception as e:
+            messagebox.showinfo("Excel", f"Archivo: {S.F_EXCEL}\n({e})", parent=self)
+
+    def _recargar(self):
+        self.store.recargar()
+        if self.store.aviso_excel:
+            messagebox.showwarning("Excel", self.store.aviso_excel, parent=self)
         self._llenar()
 
     def _plantillas(self):

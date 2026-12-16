@@ -52,3 +52,19 @@ def test_pdf_y_docx_muchos_lotes(tmp_path):
         assert len(pdf.pages) >= 2
         assert "61591" in pdf.pages[-1].extract_text() or "61591" in "".join(p.extract_text() for p in pdf.pages)
     assert os.path.getsize(tmp_path / "a.docx") > 0
+
+
+def test_excel_ida_y_vuelta(tmp_path):
+    fichas = [{"codigo": "FT0001", "producto": "IQF Strawberries", "marca": "Estándar", "organico": True,
+               "revision": "May 2026", "brix": "7 - 12", "ph": "3.2 - 4.0", "archivo": "x.pdf",
+               "defectos": [{"clave": "", "parametro": "Stem", "parametro_original": "Stem", "fruta": "",
+                             "detalle": "", "limite": "1 un"}],
+               "micro": [{"clave": "tpc", "parametro": "Total Plate Count", "spec": "<100,000 cfu/g"}]}]
+    ruta = str(tmp_path / "b.xlsx")
+    S.exportar_excel(fichas, [{"cliente": "VLM", "producto": "Mix", "organico": False,
+                               "micro": {"hepa": "Negative"}}], ruta)
+    f, p = S.leer_excel(ruta)
+    assert f[0]["codigo"] == "FT0001" and f[0]["organico"] is True
+    assert f[0]["defectos"][0]["limite"] == "1 un"
+    assert f[0]["micro"][0]["spec"] == "<100,000 cfu/g"
+    assert p[0]["micro"]["hepa"] == "Negative"
