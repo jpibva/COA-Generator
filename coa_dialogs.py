@@ -8,16 +8,48 @@ from coa_detect import _detect_micro_format, _normalizar_producto
 from coa_storage import load_micro_history, save_config
 
 
+def _vecino_vertical(widget_list, idx, delta):
+    """
+    Casilla de arriba (delta=-1) o de abajo (delta=+1) en la MISMA grilla: la fila más
+    cercana en esa dirección y, dentro de ella, la columna más cercana. None si no hay.
+    Así en VLM n1..n5 la flecha abajo baja de fila en vez de pasar a la casilla del lado.
+    """
+    w = widget_list[idx]
+    try:
+        gi = w.grid_info()
+    except tk.TclError:
+        return None
+    if not gi:
+        return None
+    fila, col = int(gi["row"]), int(gi["column"])
+    candidatos = []
+    for j, otro in enumerate(widget_list):
+        if j == idx or otro.master is not w.master:
+            continue
+        try:
+            go = otro.grid_info()
+        except tk.TclError:
+            continue
+        if not go:
+            continue
+        f2, c2 = int(go["row"]), int(go["column"])
+        if (f2 - fila) * delta > 0:
+            candidatos.append((abs(f2 - fila), abs(c2 - col), j))
+    return min(candidatos)[2] if candidatos else None
+
+
 def register_arrow_nav(widget_list):
     """
     Registra navegación fluida entre cajas de texto.
-    - Flecha Abajo / Enter / Tab: Avanza a la siguiente celda de texto.
-    - Flecha Arriba / Shift+Tab: Retrocede a la celda de texto anterior.
-    - Flecha Izquierda/Derecha: Salta de celda al llegar al borde del texto.
+    - Flecha Abajo / Arriba: casilla de abajo / arriba en la misma columna (si están en
+      una grilla); si no hay, la siguiente / anterior.
+    - Enter / Tab: avanza a la siguiente casilla (Shift+Tab retrocede).
+    - Flecha Izquierda/Derecha: salta de casilla al llegar al borde del texto.
     """
-    def _go(idx, delta):
+    def _go(idx, delta, target=None):
         if not widget_list: return
-        target = (idx + delta) % len(widget_list)
+        if target is None:
+            target = (idx + delta) % len(widget_list)
         w = widget_list[target]
         w.focus_set()
         try:
@@ -37,13 +69,14 @@ def register_arrow_nav(widget_list):
                     _go(idx, -1 if is_shift else 1)
                     return "break" # Detener el comportamiento torpe por defecto de Tkinter
                 
-                # Manejo de Flecha Arriba
-                if keysym == "Up":
-                    _go(idx, -1)
+                # Flechas Arriba / Abajo: misma columna de la grilla
+                if keysym in ("Up", "Down"):
+                    delta = -1 if keysym == "Up" else 1
+                    _go(idx, delta, _vecino_vertical(widget_list, idx, delta))
                     return "break"
-                    
-                # Manejo de Flecha Abajo o Enter
-                if keysym in ("Down", "Return"):
+
+                # Enter: siguiente casilla
+                if keysym in ("Return", "KP_Enter"):
                     _go(idx, 1)
                     return "break"
                     
@@ -117,6 +150,8 @@ class MicrobiologyInputDialog(tk.Toplevel):
 
         nb = ttk.Notebook(top)
         nb.pack(fill=tk.BOTH, expand=True)
+        # Las casillas de otras pestañas no son visibles al abrir: re-registrar al cambiar
+        nb.bind("<<NotebookTabChanged>>", lambda e: self._refrescar_nav())
         for producto, lotes in self.productos_lotes.items():
             tab = ttk.Frame(nb)
             nb.add(tab, text=producto[:30])
@@ -170,11 +205,13 @@ class MicrobiologyInputDialog(tk.Toplevel):
 
         nb_lotes = ttk.Notebook(container)
         nb_lotes.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        nb_lotes.bind("<<NotebookTabChanged>>", lambda e: self._refrescar_nav())
         self.vars[producto] = {}
         for lote in lotes:
             tab = ttk.Frame(nb_lotes)
             nb_lotes.add(tab, text=f"Lote {lote}")
             self._build_lot_tab(tab, producto, lote, params, tipo)
+        self._refrescar_nav()
 
     def _copy_lote(self, producto, lote):
         """Copia los valores del lote actual al clipboard."""
@@ -396,6 +433,12 @@ class MicrobiologyInputDialog(tk.Toplevel):
                 entry.grid(row=row_idx, column=1, padx=5, pady=3)
                 self.vars[producto][lote][clave] = var
                 row_idx += 1
+
+    def _refrescar_nav(self):
+        """Re-registra las flechas cuando cambian las casillas visibles (pestañas, formato)."""
+        if getattr(self, "_nav_pendiente", None):
+            self.after_cancel(self._nav_pendiente)
+        self._nav_pendiente = self.after(60, self._apply_arrow_nav)
 
     def _apply_arrow_nav(self):
         """Recolecta únicamente los campos Entry visibles para una navegación sin interrupciones."""

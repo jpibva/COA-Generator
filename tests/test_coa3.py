@@ -1,0 +1,77 @@
+import os
+
+import coa3_doc as D
+import coa3_specs as S
+
+
+def test_corto_spec():
+    assert D.corto_spec("<50.000 cfu/g") == "<50,000"
+    assert D.corto_spec("Negative in 25g") == "Neg./25 g"
+    assert D.corto_spec("< 10,000 CFU/g combined yeast and mold") == "<10,000 (Y+M)"
+
+
+def test_excepcion_woolworths():
+    st = S.Store.__new__(S.Store)
+    st.reglas = dict(S.REGLAS_DEFAULT)
+    st.plantillas = []
+    ficha = {"codigo": "FT0198", "micro": [{"clave": "ecoli", "spec": "<3 cfu/g"}]}
+    spec, origen = st.spec_micro("WOOLWORTHS LTD", ficha, "ecoli")
+    assert spec == "<10 cfu/g" and origen.startswith("Excepción")
+    spec, _ = st.spec_micro("OTRO CLIENTE", ficha, "ecoli")
+    assert spec == "<3 cfu/g"
+
+
+def test_defectos_una_fruta_sin_prefijo():
+    f = {"defectos": [{"clave": "color", "parametro": "Color variation", "parametro_original": "Color",
+                       "fruta": "Cherries", "limite": "5%"},
+                      {"clave": "fm", "parametro": "Foreign matter", "parametro_original": "Foreign",
+                       "fruta": "Cherries", "limite": "None / Ninguno"}]}
+    assert S.defectos_para_coa(f) == [{"parametro": "Color variation", "limite": "5%"},
+                                      {"parametro": "Foreign matter", "limite": "None"}]
+
+
+def test_pdf_y_docx_muchos_lotes(tmp_path):
+    import datetime
+    lotes = [{"lote": f"6{100 + i:03d}1", "cajas": 100, "neto": 1000, "bruto": 1100,
+              "produccion": datetime.datetime(2026, 6, 1) + datetime.timedelta(days=i),
+              "vencimiento": None, "peso_unidad": "10"} for i in range(60)]
+    m = {"coa_no": "COA-E000001-01", "fecha_emision": datetime.datetime(2026, 12, 16), "cliente": "TEST",
+         "producto": "IQF STRAWBERRIES", "embarque": "E-000001", "po": "1", "contenedor": "", "sello": "",
+         "recorder": "", "carga": "", "ficha": "FT0001", "ficha_rev": "", "lotes": lotes, "cajas": 6000,
+         "neto": 60000, "bruto": 66000, "peso_unidad": "10", "rango_prod": None, "rango_venc": None,
+         "calidad": [{"parametro": "Stem", "limite": "1 un", "resultado": "0"}], "brix": {}, "ph": {},
+         "organoleptico": [], "pesticidas": "x", "micro_tipo": "simple",
+         "micro_cols": [{"clave": "TPC", "nombre": "Total Plate Count", "clave_std": "tpc", "spec": "<50,000",
+                         "origen": "", "n_series": False}],
+         "micro_res": {l["lote"]: {"TPC": "10"} for l in lotes}, "firmante": "A", "cargo": "B", "firma_img": "",
+         "logo_img": "", "empresa": "E", "direccion": "D"}
+    D.generar_pdf(m, str(tmp_path / "a.pdf"))
+    D.generar_docx(m, str(tmp_path / "a.docx"))
+    import pdfplumber
+    with pdfplumber.open(str(tmp_path / "a.pdf")) as pdf:
+        assert len(pdf.pages) >= 2
+        assert "61591" in pdf.pages[-1].extract_text() or "61591" in "".join(p.extract_text() for p in pdf.pages)
+    assert os.path.getsize(tmp_path / "a.docx") > 0
+
+
+def test_excel_ida_y_vuelta(tmp_path):
+    fichas = [{"codigo": "FT0001", "producto": "IQF Strawberries", "marca": "Estándar", "organico": True,
+               "revision": "May 2026", "brix": "7 - 12", "ph": "3.2 - 4.0", "archivo": "x.pdf",
+               "defectos": [{"clave": "", "parametro": "Stem", "parametro_original": "Stem", "fruta": "",
+                             "detalle": "", "limite": "1 un"}],
+               "micro": [{"clave": "tpc", "parametro": "Total Plate Count", "spec": "<100,000 cfu/g"}]}]
+    ruta = str(tmp_path / "b.xlsx")
+    S.exportar_excel(fichas, [{"cliente": "VLM", "producto": "Mix", "organico": False,
+                               "micro": {"hepa": "Negative"}}], ruta)
+    f, p = S.leer_excel(ruta)
+    assert f[0]["codigo"] == "FT0001" and f[0]["organico"] is True
+    assert f[0]["defectos"][0]["limite"] == "1 un"
+    assert f[0]["micro"][0]["spec"] == "<100,000 cfu/g"
+    assert p[0]["micro"]["hepa"] == "Negative"
+
+
+def test_promedio_redondeado_a_medio():
+    assert S.promedio_limite("A: 10%; B: 3%; C: 5%")[0] == "6%"
+    assert S.promedio_limite("A: 3%; B: 3%; C: 2 %; D: 2%; E: 1%")[0] == "2%"      # 2,2 -> 2
+    assert S.promedio_limite("A: 5%; B: 4%; C: 5%; D: 3%; E: 1%")[0] == "3.5%"    # 3,6 -> 3,5
+    assert S.promedio_limite("A: 5%; B: 5.6%")[0] == "5.5%"                         # 5,3 -> 5,5

@@ -319,8 +319,19 @@ class COAGeneratorApp:
         kw_cfg = {"text": "  Configuración  "}
         if img_cfg: kw_cfg.update({"image": img_cfg, "compound": tk.LEFT})
 
-        self.notebook.add(self.tab_gen, **kw_gen)
+        # Generador oficial (v3): documento desde cero. El anterior (plantillas .docx) queda disponible.
+        try:
+            from coa3_ui import TabCOANuevo
+            self.tab_coa3 = TabCOANuevo(self.notebook, root)
+            kw_nuevo = dict(kw_gen, text="  Generador COA  ")
+            self.notebook.add(self.tab_coa3, **kw_nuevo)
+        except Exception:
+            logging.error("No se pudo cargar el Generador COA", exc_info=True)
+        kw_ant = {"text": "  Generador anterior (plantillas)  "}
+        self.notebook.add(self.tab_gen, **kw_ant)
         self.notebook.add(self.tab_config, **kw_cfg)
+        if getattr(self, "tab_coa3", None) is not None:
+            self.notebook.select(self.tab_coa3)
         
         # 3. Botón Acerca de (con estilo Burbuja Frutiger Aero)
         kw_info = {"text": " Acerca de", "bg": "#3498DB", "fg": "white", 

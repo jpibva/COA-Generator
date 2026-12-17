@@ -31,8 +31,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt pyinstaller pywin32
-      - run: pyinstaller --noconfirm --onefile --windowed --name GeneradorCOA Generador_COA.py
+      - run: pip install -r requirements.txt pyinstaller pywin32 pytest
+      # Genera un PDF y un Word de prueba en Windows antes de armar el exe
+      - run: python -m pytest -q tests/test_coa3.py
+      - run: pyinstaller --noconfirm --onefile --windowed --name GeneradorCOA --collect-submodules reportlab.pdfbase --hidden-import reportlab.graphics.barcode Generador_COA.py
+      # Falla si alguna librería necesaria quedó fuera del exe
+      - shell: pwsh
+        run: |
+          $w = Get-Content build/GeneradorCOA/warn-GeneradorCOA.txt -Raw
+          foreach ($m in 'reportlab', 'pdfplumber', 'docx', 'openpyxl', 'PIL') {
+            if ($w -match "missing module named '?$m'? ") { Write-Error "Falta $m en el exe"; exit 1 }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: GeneradorCOA-${{ github.ref_name }}
