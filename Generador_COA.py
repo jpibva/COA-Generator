@@ -2602,10 +2602,14 @@ if __name__ == "__main__":
     root = tk.Tk()
     root.title("Generador de COA - Control de Calidad")
     
-    try:
-        root.iconbitmap(os.path.join(APP_DIR, "ico.ico")) 
-    except:
-        pass
+    for _ico in (os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "app.ico"),
+                 os.path.join(APP_DIR, "app.ico"), os.path.join(APP_DIR, "ico.ico")):
+        try:
+            if os.path.exists(_ico):
+                root.iconbitmap(default=_ico)
+                break
+        except Exception:
+            pass
         
     app = COAGeneratorApp(root)
     

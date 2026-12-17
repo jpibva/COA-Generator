@@ -34,7 +34,8 @@ jobs:
       - run: pip install -r requirements.txt pyinstaller pywin32 pytest
       # Genera un PDF y un Word de prueba en Windows antes de armar el exe
       - run: python -m pytest -q tests/test_coa3.py
-      - run: pyinstaller --noconfirm --onefile --windowed --name GeneradorCOA --collect-submodules reportlab.pdfbase --hidden-import reportlab.graphics.barcode Generador_COA.py
+      - run: python version_info.py
+      - run: pyinstaller --noconfirm --onefile --windowed --name GeneradorCOA --icon app.ico --add-data "app.ico;." --version-file version_info.txt --collect-submodules reportlab.pdfbase --hidden-import reportlab.graphics.barcode Generador_COA.py
       # Falla si alguna librería necesaria quedó fuera del exe
       - shell: pwsh
         run: |
@@ -45,7 +46,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: GeneradorCOA-${{ github.ref_name }}
-          path: dist/GeneradorCOA.exe
+          path: |
+            dist/GeneradorCOA.exe
+            herramientas/Confiar_Generador_COA.ps1
       - if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
