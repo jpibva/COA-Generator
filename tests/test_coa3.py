@@ -75,3 +75,13 @@ def test_promedio_redondeado_a_medio():
     assert S.promedio_limite("A: 3%; B: 3%; C: 2 %; D: 2%; E: 1%")[0] == "2%"      # 2,2 -> 2
     assert S.promedio_limite("A: 5%; B: 4%; C: 5%; D: 3%; E: 1%")[0] == "3.5%"    # 3,6 -> 3,5
     assert S.promedio_limite("A: 5%; B: 5.6%")[0] == "5.5%"                         # 5,3 -> 5,5
+
+
+def test_fmt_resultado():
+    import coa3_doc as D
+    assert D.fmt_resultado("°Brix", "12º") == "12"
+    assert D.fmt_resultado("Insect damage", "0.00 %") == "0%"
+    assert D.fmt_resultado("Color", "1,30%") == "1.3%"
+    assert D.fmt_resultado("Color", "2.5%") == "2.5%"
+    assert D.fmt_resultado("Stem", "1") == "1"
+    assert D.fmt_resultado("Foreign matter", "None") == "None"

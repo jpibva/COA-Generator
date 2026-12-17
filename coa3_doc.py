@@ -238,13 +238,54 @@ def tabla_lotes(m):
 def filas_calidad(m):
     filas = []
     if m["brix"].get("resultado") or m["brix"].get("limite"):
-        filas.append(("°Brix", m["brix"].get("limite", ""), m["brix"].get("resultado", "")))
+        filas.append(("°Brix", m["brix"].get("limite", ""), fmt_resultado("brix", m["brix"].get("resultado", ""))))
     if m["ph"].get("resultado") or m["ph"].get("limite"):
         filas.append(("pH", m["ph"].get("limite", ""), m["ph"].get("resultado", "")))
     for c in m["calidad"]:
         if str(c.get("resultado", "")).strip():
-            filas.append((c["parametro"], c.get("limite", ""), c["resultado"]))
+            filas.append((c["parametro"], c.get("limite", ""), fmt_resultado(c["parametro"], c["resultado"])))
     return filas
+
+
+def fmt_resultado(parametro, res):
+    """Normaliza un resultado de calidad: '0.00 %' -> '0%', '1,30%' -> '1.3%', '12º' (Brix) -> '12'."""
+    t = str(res or "").strip()
+    if not t:
+        return t
+    if "brix" in str(parametro).lower():
+        t = re.sub(r"\s*[º°˚]\s*$", "", t)
+    mm = re.fullmatch(r"([<>≤≥]?)\s*(\d+(?:[.,]\d+)?)\s*%", t)
+    if mm:
+        num = mm.group(2).replace(",", ".")
+        if "." in num:
+            num = num.rstrip("0").rstrip(".")
+        t = f"{mm.group(1)}{num}%"
+    return t
+
+
+def notas_coa(m):
+    """Nota al pie: solo explica las abreviaturas que aparecen en la tabla de micro."""
+    enc, specs, filas, _ = tabla_micro(m)
+    celdas = " | ".join(str(x) for fila in specs + filas for x in fila)
+    abrev = []
+    if re.search(r"\bNeg\.", celdas):
+        abrev.append("Neg. = negative")
+    if re.search(r"\bND\b", celdas):
+        abrev.append("ND = not detected")
+    if "Y+M" in celdas:
+        abrev.append("Y+M = combined yeast and mould")
+    n_lotes = len(m["lotes"])
+    partes = ["; ".join(abrev) + "." if abrev else ""]
+    partes.append((f"Covers all {n_lotes} lots ({_miles(m['cajas'])} cases)" if n_lotes != 1 else
+                   f"Covers lot {m['lotes'][0]['lote'] if m['lotes'] else ''} ({_miles(m['cajas'])} cases)")
+                  + (f" of shipment {m['embarque']}." if m["embarque"] else "."))
+    if m["micro_tipo"] == "n_series":
+        partes.append("m = acceptable level; M = rejection level; c = max. samples between m and M.")
+    if m.get("reemplaza"):
+        partes.append(f"This certificate supersedes {m['reemplaza']}.")
+    if m.get("nota_mix"):
+        partes.append("Defect limits for blends are the average of the ingredient limits.")
+    return " ".join(x for x in partes if x)
 
 
 CORTOS = {
@@ -319,9 +360,9 @@ def _registrar_fuentes():
     candidatos = [
         (r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\arialbd.ttf"),
         (r"C:\Windows\Fonts\calibri.ttf", r"C:\Windows\Fonts\calibrib.ttf"),
-        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
         ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
          "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
     ]
     for normal, negrita in candidatos:
         if os.path.exists(normal) and os.path.exists(negrita):
@@ -345,7 +386,9 @@ def _txt_seguro(s):
     return s
 
 
-def generar_pdf(m, ruta):
+def _armar_pdf(m, ruta, compacto=False):
+    k = 0.5 if compacto else 1.0
+    total_paginas = [0]
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_LEFT, TA_RIGHT
     from reportlab.lib.pagesizes import letter
@@ -388,6 +431,7 @@ def generar_pdf(m, ruta):
 
         def save(self):
             total = len(self._paginas)
+            total_paginas[0] = total
             for i, estado in enumerate(self._paginas, 1):
                 self.__dict__.update(estado)
                 self._pie(i, total)
@@ -443,7 +487,7 @@ def generar_pdf(m, ruta):
     t = Table([[logo, titulo]], colWidths=[ancho * 0.45, ancho * 0.55])
     t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
                            ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
-    h += [t, Spacer(1, 10)]
+    h += [t, Spacer(1, 10 * k)]
 
     # ---------- tiles: embarque, PO, lotes (los vacíos no se muestran)
     def tile(etq, val, oscuro=True, extra=""):
@@ -463,10 +507,10 @@ def generar_pdf(m, ruta):
     tiles.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (nt - 2, 0), azul) if nt > 1 else ("BACKGROUND", (0, 0), (0, 0), claro),
         ("BACKGROUND", (nt - 1, 0), (nt - 1, 0), claro),
-        ("LEFTPADDING", (0, 0), (-1, -1), 9), ("TOPPADDING", (0, 0), (-1, -1), 7),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 8), ("LINEAFTER", (0, 0), (nt - 2, 0), 4, colors.white),
+        ("LEFTPADDING", (0, 0), (-1, -1), 9), ("TOPPADDING", (0, 0), (-1, -1), max(4, 7 * k)),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), max(4, 8 * k)), ("LINEAFTER", (0, 0), (nt - 2, 0), 4, colors.white),
     ]))
-    h += [tiles, Spacer(1, 8)]
+    h += [tiles, Spacer(1, 8 * k)]
 
     # ---------- banda de producto (datos del embarque)
     pares = datos_banda(m)
@@ -482,9 +526,9 @@ def generar_pdf(m, ruta):
         ("SPAN", (0, 0), (-1, 0)), ("BACKGROUND", (0, 0), (-1, -1), claro),
         ("LEFTPADDING", (0, 0), (-1, -1), 9), ("TOPPADDING", (0, 0), (-1, -1), 3),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 3), ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("TOPPADDING", (0, 0), (-1, 0), 8), ("BOTTOMPADDING", (0, -1), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, 0), max(4, 8 * k)), ("BOTTOMPADDING", (0, -1), (-1, -1), max(4, 8 * k)),
     ]))
-    h += [banda, Spacer(1, 10)]
+    h += [banda, Spacer(1, 10 * k)]
 
     # ---------- detalle de lotes
     enc_l, filas_l, total_l = tabla_lotes(m)
@@ -499,7 +543,7 @@ def generar_pdf(m, ruta):
         ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
     ]))
-    h += [P("<b>Lot detail</b>", raw=True, size=9.5), Spacer(1, 3), tl, Spacer(1, 10)]
+    h += [P("<b>Lot detail</b>", raw=True, size=9.5), Spacer(1, 3), tl, Spacer(1, 10 * k)]
 
     # ---------- calidad + pesticidas
     fc = filas_calidad(m)
@@ -515,8 +559,8 @@ def generar_pdf(m, ruta):
                                   wq * (0.15 if largo else 0.20)], repeatRows=1)
     qt.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), azul), ("LINEBELOW", (0, 1), (-1, -1), 0.4, linea),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5), ("LEFTPADDING", (0, 0), (-1, -1), 4),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 2.5 if k == 1 else 1.5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5 if k == 1 else 1.5), ("LEFTPADDING", (0, 0), (-1, -1), 4),
     ]))
     tit_q = P(("<b>Quality</b> <font size=7.5 color='#%s'>(average of all lots)</font>" % GRIS
                   if len(m["lotes"]) > 1 else "<b>Quality</b>"), raw=True, size=9.5)
@@ -532,14 +576,14 @@ def generar_pdf(m, ruta):
         dos = Table([[pest, organo]], colWidths=[ancho * 0.46, ancho * 0.54])
         dos.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
                                  ("LEFTPADDING", (1, 0), (1, 0), 12)]))
-        h += [dos, Spacer(1, 10), tit_q, Spacer(1, 3), qt]
+        h += [dos, Spacer(1, 10 * k), tit_q, Spacer(1, 3), qt]
     else:
         der = ([Spacer(1, 15), pest, Spacer(1, 7)] if pest else [Spacer(1, 15)]) + organo
         dos = Table([[[tit_q, Spacer(1, 3), qt], der]], colWidths=[ancho * 0.54, ancho * 0.46])
         dos.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
                                  ("RIGHTPADDING", (0, 0), (0, 0), 10), ("RIGHTPADDING", (1, 0), (1, 0), 0)]))
         h += [dos]
-    h += [Spacer(1, 12)]
+    h += [Spacer(1, 12 * k)]
 
     # ---------- microbiología por lote
     enc, specs, filas, bloques = tabla_micro(m)
@@ -581,36 +625,36 @@ def generar_pdf(m, ruta):
     mt.setStyle(TableStyle(estilo))
     titulo_m = "Microbiology by lot" + (" (sampling plan n = 5)" if n_series else "")
     h += [P(f"<b>{titulo_m}</b> <font size=7.5 color='#{GRIS}'>CFU/g unless stated</font>", raw=True, size=9.5),
-          Spacer(1, 3), mt, Spacer(1, 8)]
+          Spacer(1, 3), mt, Spacer(1, 8 * k)]
 
-    notas = ("Neg. = negative; ND = not detected; Y+M = combined yeast and mold. "
-             + (f"Covers all {n_lotes} lots ({_miles(m['cajas'])} cases)" if n_lotes != 1 else
-                f"Covers lot {m['lotes'][0]['lote'] if m['lotes'] else ''} ({_miles(m['cajas'])} cases)")
-             + (f" of shipment {m['embarque']}." if m["embarque"] else "."))
-    if n_series:
-        notas += " m = acceptable level; M = rejection level; c = max. samples between m and M."
-    if m.get("reemplaza"):
-        notas += f" This certificate supersedes {m['reemplaza']}."
-    if m.get("nota_mix"):
-        notas += " Defect limits for blends are the average of the ingredient limits."
-    h.append(P(notas, size=7, color=gris))
-    h.append(Spacer(1, 14))
-
-    # ---------- firma
+    notas = notas_coa(m)
+    p_notas = P(notas, size=7, color=gris)
+    # ---------- firma (va junto con la nota: nunca sola en una página)
     firma = ""
     if m["firma_img"] and os.path.exists(m["firma_img"]):
-        firma = _imagen_rl(Image, m["firma_img"], 2.3 * inch, 0.95 * inch)
+        firma = _imagen_rl(Image, m["firma_img"], 2.3 * inch, (0.95 if k == 1 else 0.62) * inch)
     bloque = Table([[firma, [P("Certified by", size=7, color=gris), P(m["firmante"], size=9.5, bold=True),
                              P(f"{m['cargo']} · {_fmt_fecha(m['fecha_emision'])}", size=8, color=gris)],
                      [P(m["empresa"], size=8, bold=True, align=TA_RIGHT), P(m["direccion"], size=7.5, color=gris,
                                                                            align=TA_RIGHT)]]],
                    colWidths=[2.5 * inch, ancho * 0.33, ancho - 2.5 * inch - ancho * 0.33])
     bloque.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), claro), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                                ("TOPPADDING", (0, 0), (-1, -1), 8), ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                                ("TOPPADDING", (0, 0), (-1, -1), 8 * k), ("BOTTOMPADDING", (0, 0), (-1, -1), 8 * k),
                                 ("LEFTPADDING", (0, 0), (-1, -1), 9), ("RIGHTPADDING", (0, 0), (-1, -1), 9)]))
-    h.append(KeepTogether([bloque]))
+    h.append(KeepTogether([p_notas, Spacer(1, 14 * k), bloque]))
     doc.build(h, canvasmaker=NumCanvas)
+    return total_paginas[0]
+
+
+def generar_pdf(m, ruta):
+    """Arma el PDF. Si no cabe en las páginas justas, prueba una versión más compacta
+    (menos aire entre bloques, firma más chica) y se queda con la que ocupe menos páginas."""
+    import io
+    paginas = _armar_pdf(m, ruta)
+    if paginas > 1 and _armar_pdf(m, io.BytesIO(), compacto=True) < paginas:
+        _armar_pdf(m, ruta, compacto=True)
     return ruta
+
 
 
 def col_w_previo(m, enc, ancho_pt):
@@ -965,16 +1009,7 @@ def generar_docx(m, ruta):
                 for par in c.paragraphs:
                     par.paragraph_format.keep_with_next = True
     doc.add_paragraph()
-    notas = ("Neg. = negative; ND = not detected; Y+M = combined yeast and mold. "
-             + (f"Covers all {n_lotes} lots ({_miles(m['cajas'])} cases)" if n_lotes != 1 else
-                f"Covers lot {m['lotes'][0]['lote'] if m['lotes'] else ''} ({_miles(m['cajas'])} cases)")
-             + (f" of shipment {m['embarque']}." if m["embarque"] else "."))
-    if n_series:
-        notas += " m = acceptable level; M = rejection level; c = max. samples between m and M."
-    if m.get("reemplaza"):
-        notas += f" This certificate supersedes {m['reemplaza']}."
-    if m.get("nota_mix"):
-        notas += " Defect limits for blends are the average of the ingredient limits."
+    notas = notas_coa(m)
     texto(doc.add_paragraph(), notas, 7, color=gris)
     doc.add_paragraph()
 
