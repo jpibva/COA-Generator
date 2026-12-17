@@ -438,7 +438,8 @@ def generar_pdf(m, ruta):
     if m["logo_img"] and os.path.exists(m["logo_img"]):
         logo = _imagen_rl(Image, m["logo_img"], 1.9 * inch, 0.62 * inch)
     titulo = [P("Certificate of Analysis", size=17, bold=True, align=TA_RIGHT, leading=21),
-              P(f"No. {m['coa_no']} · Issued {_fmt_fecha(m['fecha_emision'])}", size=8, color=gris, align=TA_RIGHT)]
+              P(f"No. {m['coa_no']} · Issued {_fmt_fecha(m['fecha_emision'])}"
+                + (f" · Supersedes {m['reemplaza']}" if m.get("reemplaza") else ""), size=8, color=gris, align=TA_RIGHT)]
     t = Table([[logo, titulo]], colWidths=[ancho * 0.45, ancho * 0.55])
     t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
                            ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
@@ -588,6 +589,8 @@ def generar_pdf(m, ruta):
              + (f" of shipment {m['embarque']}." if m["embarque"] else "."))
     if n_series:
         notas += " m = acceptable level; M = rejection level; c = max. samples between m and M."
+    if m.get("reemplaza"):
+        notas += f" This certificate supersedes {m['reemplaza']}."
     if m.get("nota_mix"):
         notas += " Defect limits for blends are the average of the ingredient limits."
     h.append(P(notas, size=7, color=gris))
@@ -795,7 +798,8 @@ def generar_docx(m, ruta):
         except Exception:
             pass
     texto(t.cell(0, 1), "Certificate of Analysis", 17, bold=True, align=WD_ALIGN_PARAGRAPH.RIGHT)
-    texto(t.cell(0, 1), f"No. {m['coa_no']} · Issued {_fmt_fecha(m['fecha_emision'])}", 8, color=gris,
+    texto(t.cell(0, 1), f"No. {m['coa_no']} · Issued {_fmt_fecha(m['fecha_emision'])}"
+          + (f" · Supersedes {m['reemplaza']}" if m.get("reemplaza") else ""), 8, color=gris,
           align=WD_ALIGN_PARAGRAPH.RIGHT, nuevo=True)
 
     # tiles (los vacíos no se muestran)
@@ -967,6 +971,8 @@ def generar_docx(m, ruta):
              + (f" of shipment {m['embarque']}." if m["embarque"] else "."))
     if n_series:
         notas += " m = acceptable level; M = rejection level; c = max. samples between m and M."
+    if m.get("reemplaza"):
+        notas += f" This certificate supersedes {m['reemplaza']}."
     if m.get("nota_mix"):
         notas += " Defect limits for blends are the average of the ingredient limits."
     texto(doc.add_paragraph(), notas, 7, color=gris)

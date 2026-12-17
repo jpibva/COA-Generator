@@ -13,6 +13,7 @@ from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
 import coa3_doc as D
+import coa3_registro as R
 import coa3_specs as S
 from coa_config import config
 from coa_detect import _detect_micro_format, canonical_client
@@ -59,8 +60,12 @@ class TabCOANuevo(ttk.Frame):
         self.opciones = {}           # producto -> pesticidas / organoléptico / micro (OpcionesDialog)
         self.sin_ficha = set()       # productos que se hacen sin ficha (COA manual)
         self.vars_emb = {}
+        self._cargando = False
+        self._job_guardar = None
         instalar_copiar_pegar(root)
         self._build()
+        for v in list(self.vars_emb.values()) + [self.var_fecha]:
+            v.trace_add("write", lambda *a: self._autoguardar())
 
     # ------------------------------------------------------------ UI
     def _build(self):
@@ -71,6 +76,8 @@ class TabCOANuevo(ttk.Frame):
         self.lbl_pl = ttk.Label(top, text="Sin PL cargado", foreground="gray")
         self.lbl_pl.pack(side=tk.LEFT, padx=8)
         ttk.Button(top, text="⚙ Ajustes", command=self.abrir_ajustes).pack(side=tk.RIGHT)
+        ttk.Button(top, text="📒 Registro", command=self.abrir_registro).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(top, text="📂 Borradores", command=self.abrir_borradores).pack(side=tk.RIGHT)
         ttk.Button(top, text="📐 Reglas", command=self.abrir_reglas).pack(side=tk.RIGHT, padx=4)
         ttk.Button(top, text="📚 Fichas", command=self.abrir_fichas).pack(side=tk.RIGHT)
 
@@ -143,6 +150,7 @@ class TabCOANuevo(ttk.Frame):
         self.productos, self.lotes, self.formatos = [], {}, {}
         self.calidad, self.micro, self.extras = {}, {}, []
         self.opciones, self.sin_ficha = {}, set()
+        self._emitido = ""
         self._extras_btn()
 
     def cargar_pl_ruta(self, path):
@@ -168,6 +176,12 @@ class TabCOANuevo(ttk.Frame):
         self.formatos = {p: _detect_micro_format(cliente, p) for p in self.productos}
         self.lbl_pl.configure(text=os.path.basename(path), foreground="black")
         self._refrescar()
+        prev = R.leer_borrador(R.clave_borrador(self.vars_emb["embarque"].get(), self.productos))
+        if prev and messagebox.askyesno(
+                "Borrador", f"Hay trabajo guardado de este embarque ({prev.get('guardado', '')}"
+                + (f", ya emitido el {prev['emitido']}" if prev.get("emitido") else "") +
+                ").\n\n¿Recuperar calidad, microbiología, opciones y cambios en lotes?", parent=self):
+            self._cargar_estado(prev, solo_trabajo=True)
         faltan = [p for p in self.productos if not self.store.ficha_de(p)]
         if faltan:
             self.lbl_estado.configure(text=f"{len(faltan)} producto(s) sin ficha: doble clic para elegirla.",
@@ -231,6 +245,7 @@ class TabCOANuevo(ttk.Frame):
         if dlg.resultado is not None:
             self.extras = dlg.resultado
             self._extras_btn()
+            self._autoguardar()
 
     def _extras_btn(self):
         self.btn_extras.configure(text=f"+ Extras ({len(self.extras)})")
@@ -249,6 +264,72 @@ class TabCOANuevo(ttk.Frame):
                                                             self.formatos.get(p, ""), cal, mic))
         if sel and self.tree.exists(sel[0]):
             self.tree.selection_set(sel)
+        self._autoguardar()
+
+    # ------------------------------------------------------------ borradores (se guardan solos)
+    def _estado(self):
+        return {"info": {k: v.get() for k, v in self.vars_emb.items()}, "fecha": self.var_fecha.get(),
+                "pl_path": self.pl_path, "productos": self.productos, "lotes": self.lotes,
+                "formatos": self.formatos, "calidad": self.calidad, "micro": self.micro,
+                "extras": [list(x) for x in self.extras], "opciones": self.opciones,
+                "sin_ficha": sorted(self.sin_ficha), "emitido": getattr(self, "_emitido", "")}
+
+    def _autoguardar(self):
+        if self._cargando or not self.productos:
+            return
+        if self._job_guardar:
+            self.after_cancel(self._job_guardar)
+        self._job_guardar = self.after(800, self._guardar_ahora)
+
+    def _guardar_ahora(self):
+        self._job_guardar = None
+        try:
+            R.guardar_borrador(R.clave_borrador(self.vars_emb["embarque"].get(), self.productos), self._estado())
+        except Exception:
+            import logging
+            logging.error("No se pudo guardar el borrador", exc_info=True)
+
+    def _cargar_estado(self, d, solo_trabajo=False):
+        self._cargando = True
+        try:
+            if not solo_trabajo:
+                for k, v in self.vars_emb.items():
+                    v.set(d.get("info", {}).get(k, ""))
+                self.var_fecha.set(d.get("fecha") or datetime.now().strftime("%d-%m-%Y"))
+                self.pl_path = d.get("pl_path", "")
+                self.productos = list(d.get("productos", []))
+                self.formatos = dict(d.get("formatos", {}))
+            self.lotes.update({p: l for p, l in d.get("lotes", {}).items() if p in self.productos})
+            self.calidad = {p: c for p, c in d.get("calidad", {}).items() if p in self.productos}
+            self.micro = {p: m for p, m in d.get("micro", {}).items() if p in self.productos}
+            self.opciones = {p: o for p, o in d.get("opciones", {}).items() if p in self.productos}
+            self.extras = [tuple(x) for x in d.get("extras", [])]
+            self.sin_ficha = set(d.get("sin_ficha", [])) & set(self.productos)
+            self._emitido = d.get("emitido", "")
+            self._extras_btn()
+        finally:
+            self._cargando = False
+        self._refrescar()
+
+    def abrir_borradores(self):
+        dlg = BorradoresDialog(self)
+        self.wait_window(dlg)
+        if dlg.clave:
+            d = R.leer_borrador(dlg.clave)
+            if d:
+                self._limpiar()
+                self._cargar_estado(d)
+                self.lbl_pl.configure(text=f"Borrador: {d.get('info', {}).get('embarque') or dlg.clave}",
+                                      foreground="#16324F")
+
+    def abrir_registro(self):
+        if not os.path.exists(R.F_REGISTRO):
+            messagebox.showinfo("Registro", "Aún no se ha emitido ningún COA con este generador.", parent=self)
+            return
+        try:
+            os.startfile(R.F_REGISTRO)  # type: ignore[attr-defined]
+        except Exception as e:
+            messagebox.showinfo("Registro", f"Archivo: {R.F_REGISTRO}\n({e})", parent=self)
 
     def _producto_sel(self):
         sel = self.tree.selection()
@@ -328,6 +409,7 @@ class TabCOANuevo(ttk.Frame):
         self.wait_window(dlg)
         if dlg.resultado:
             self.opciones[p] = dlg.resultado
+            self._autoguardar()
 
     def abrir_micro(self):
         if not self.productos:
@@ -423,8 +505,19 @@ class TabCOANuevo(ttk.Frame):
             fecha = datetime.strptime(self.var_fecha.get().strip(), "%d-%m-%Y")
         except ValueError:
             fecha = datetime.now()
-        hechos, errores = [], []
+        hechos, errores, registros = [], [], []
         emb_corto = info["embarque"].replace("E-", "E") or fecha.strftime("M%y%m%d")
+        nombres = {p: _limpio(" ".join(x for x in ("COA", info["embarque"], p) if x)) for p in self.productos}
+        revs = {p: R.siguiente_revision(destino, nombres[p]) for p in self.productos}
+        if any(r > 1 for r in revs.values()):
+            resp = messagebox.askyesnocancel(
+                "Reemisión", "Ya existe un COA de este embarque en la carpeta.\n\n"
+                "Sí = emitir una revisión nueva (Rev02, Rev03…) que indica a cuál reemplaza.\n"
+                "No = sobrescribir el archivo anterior.\nCancelar = no generar.", parent=self)
+            if resp is None:
+                return
+            if resp is False:
+                revs = {p: max(1, r - 1) for p, r in revs.items()}
         for i, p in enumerate(self.productos, 1):
             try:
                 ficha = self.store.ficha_de(p)
@@ -435,14 +528,27 @@ class TabCOANuevo(ttk.Frame):
                     store=self.store, info=info, producto=p, lotes=self.lotes[p], ficha=ficha,
                     formato_nombre=fmt_nombre, formato=fmt, micro_resultados=self.micro.get(p, {}),
                     calidad=cal["filas"], brix=cal["brix"], ph=cal["ph"],
-                    coa_no=f"COA-{emb_corto}-{i:02d}", fecha_emision=fecha, extras=self.extras,
+                    coa_no=f"COA-{emb_corto}-{i:02d}" + (f"-R{revs[p]:02d}" if revs[p] > 1 else ""),
+                    fecha_emision=fecha, extras=self.extras,
                     nota_mix=cal.get("nota_mix", False))
                 aplicar_opciones(m, self.opciones.get(p))
-                nombre = _limpio(" ".join(x for x in ("COA", info["embarque"], p) if x))
+                if revs[p] > 1:
+                    base_no = f"COA-{emb_corto}-{i:02d}"
+                    m["reemplaza"] = base_no + (f"-R{revs[p] - 1:02d}" if revs[p] > 2 else "")
+                nombre = nombres[p] + (f" Rev{revs[p]:02d}" if revs[p] > 1 else "")
                 if self.var_pdf.get():
                     hechos.append(D.generar_pdf(m, os.path.join(destino, nombre + ".pdf")))
                 if self.var_docx.get():
                     hechos.append(D.generar_docx(m, os.path.join(destino, nombre + ".docx")))
+                registros.append({
+                    "Fecha emisión": fecha.strftime("%d-%m-%Y") + datetime.now().strftime(" %H:%M"),
+                    "N° COA": m["coa_no"], "Revisión": f"{revs[p]:02d}", "Reemplaza a": m.get("reemplaza", ""),
+                    "Cliente": info.get("cliente", ""), "Embarque": info.get("embarque", ""), "PO": info.get("po", ""),
+                    "Producto": p, "Ficha": m.get("ficha", "") or "Sin ficha",
+                    "Lotes": ", ".join(l["lote"] for l in self.lotes[p]), "N° lotes": len(self.lotes[p]),
+                    "Cajas": D._miles(m["cajas"]), "Kg netos": D._miles(m["neto"]),
+                    "Archivo": os.path.join(destino, nombre), "Emitido por": R.usuario(),
+                    "Origen": "PL" if self.pl_path else "Manual"})
                 for l in self.lotes[p]:
                     vals = self.micro.get(p, {}).get(l["lote"], {})
                     if any(str(v).strip() for v in vals.values()):
@@ -461,6 +567,12 @@ class TabCOANuevo(ttk.Frame):
         self.store.ajustes["formato_pdf"] = self.var_pdf.get()
         self.store.ajustes["formato_word"] = self.var_docx.get()
         self.store.guardar_ajustes()
+        if registros:
+            aviso = R.registrar(registros)
+            if aviso:
+                messagebox.showwarning("Registro", aviso, parent=self)
+            self._emitido = datetime.now().strftime("%d-%m-%Y %H:%M")
+            self._guardar_ahora()
         if errores:
             messagebox.showerror("Generar", "Errores:\n" + "\n".join(errores), parent=self)
         if hechos:
@@ -785,6 +897,51 @@ def _numero(txt):
 
 def _fmt(n):
     return f"{n:,.2f}".rstrip("0").rstrip(".") if n % 1 else f"{int(n):,}"
+
+
+class BorradoresDialog(tk.Toplevel):
+    """Trabajo guardado automáticamente: se puede retomar o borrar."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Borradores")
+        self.transient(parent)
+        self.grab_set()
+        self.clave = None
+        ttk.Label(self, text="El programa guarda solo cada COA en preparación. Elige uno para retomarlo.",
+                  foreground="gray").pack(anchor=tk.W, padx=12, pady=(10, 4))
+        self.tv = ttk.Treeview(self, columns=("g", "c", "e", "p", "x"), show="headings", height=14)
+        for c, t, w in (("g", "Guardado", 120), ("c", "Cliente", 170), ("e", "Embarque", 90),
+                        ("p", "Productos", 300), ("x", "Emitido", 110)):
+            self.tv.heading(c, text=t)
+            self.tv.column(c, width=w)
+        self.tv.pack(fill=tk.BOTH, expand=True, padx=12)
+        self.tv.bind("<Double-1>", lambda e: self._ok())
+        self._llenar()
+        bb = ttk.Frame(self)
+        bb.pack(fill=tk.X, padx=12, pady=8)
+        ttk.Button(bb, text="🗑 Borrar", command=self._borrar).pack(side=tk.LEFT)
+        ttk.Button(bb, text="Retomar", command=self._ok).pack(side=tk.RIGHT)
+        ttk.Button(bb, text="Cerrar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
+        _centrar(self, parent, 840, 440)
+
+    def _llenar(self):
+        self.tv.delete(*self.tv.get_children())
+        for clave, r in R.listar_borradores():
+            self.tv.insert("", tk.END, iid=clave, values=(r["guardado"], r["cliente"], r["embarque"],
+                                                          "; ".join(r["productos"])[:90], r["emitido"] or "—"))
+
+    def _borrar(self):
+        sel = self.tv.selection()
+        if sel and messagebox.askyesno("Borradores", "¿Borrar el borrador seleccionado?", parent=self):
+            R.borrar_borrador(sel[0])
+            self._llenar()
+
+    def _ok(self):
+        sel = self.tv.selection()
+        if sel:
+            self.clave = sel[0]
+            self.destroy()
 
 
 class ExtrasDialog(tk.Toplevel):

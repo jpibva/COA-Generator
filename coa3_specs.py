@@ -199,8 +199,11 @@ class Store:
         for f in self.fichas.values():   # una sola forma: parámetro + límite tal cual se imprime
             ed = f.pop("limites_editados", {}) or {}
             if ed or any(d.get("clave") or d.get("fruta") or d.get("detalle") for d in f.get("defectos", [])):
+                prev = {d.get("parametro"): d for d in f.get("defectos", [])}
                 f["defectos"] = [{"clave": "", "parametro": d["parametro"], "parametro_original": d["parametro"],
-                                  "fruta": "", "detalle": "", "limite": ed.get(d["parametro"], d["limite"])}
+                                  "fruta": "", "detalle": "", "limite": ed.get(d["parametro"], d["limite"]),
+                                  "revisar": "" if d["parametro"] in ed else prev.get(d["parametro"], {}).get("revisar", ""),
+                                  "detalle_ficha": prev.get(d["parametro"], {}).get("detalle_ficha", "")}
                                  for d in defectos_para_coa(f)]
                 for nombre, lim in ed.items():
                     if not any(d["parametro"] == nombre for d in f["defectos"]):
@@ -520,6 +523,8 @@ HOJA_INFO = [
     "",
     "Hoja Fichas: una fila por ficha (Código único). Orgánico: Sí / No.",
     "Hoja Defectos: una fila por parámetro. El Orden define cómo aparecen en el COA. Límite = texto tal cual se imprime.",
+    "  Columna Revisar: filas que conviene mirar (lectura automática dudosa). Filtra por ella, corrige el Límite",
+    "  mirando la columna 'Detalle en la ficha' y borra el texto de Revisar cuando esté OK.",
     "Hoja Micro: Clave = nombre estándar (tpc, coliforms, ecoli, saureus, yeast, mold, yeast_mold, salmonella,",
     "            listeria, listeria_mono, hepa, noro, stec). Especificación = texto de la ficha.",
     "Hoja Plantillas_Micro: specs de las plantillas antiguas; solo se usan si la ficha no trae el parámetro.",
@@ -541,7 +546,7 @@ def exportar_excel(fichas, plantillas, ruta):
     info.column_dimensions["A"].width = 120
     hojas = {
         "Fichas": ["Código", "Producto", "Carpeta / marca", "Orgánico", "Revisión", "Brix", "pH", "Archivo PDF"],
-        "Defectos": ["Código", "Orden", "Parámetro", "Límite"],
+        "Defectos": ["Código", "Orden", "Parámetro", "Límite", "Revisar", "Detalle en la ficha (referencia)"],
         "Micro": ["Código", "Clave", "Parámetro", "Especificación"],
         "Plantillas_Micro": ["Cliente", "Producto", "Orgánico", "Clave", "Especificación"],
     }
@@ -556,8 +561,11 @@ def exportar_excel(fichas, plantillas, ruta):
                              "Sí" if f.get("organico") else "No", f.get("revision", ""), f.get("brix", ""),
                              f.get("ph", ""), f.get("archivo", "")])
         editados = f.get("limites_editados", {})
+        extra = {d.get("parametro"): d for d in f.get("defectos", [])}
         for i, d in enumerate(defectos_para_coa(f), 1):
-            ws["Defectos"].append([f["codigo"], i, d["parametro"], editados.get(d["parametro"], d["limite"])])
+            e = extra.get(d["parametro"], {})
+            ws["Defectos"].append([f["codigo"], i, d["parametro"], editados.get(d["parametro"], d["limite"]),
+                                   e.get("revisar", ""), e.get("detalle_ficha", "")])
         vistos = set()
         for m in f.get("micro", []):
             k = m.get("clave") or ""
@@ -570,7 +578,7 @@ def exportar_excel(fichas, plantillas, ruta):
         for k, v in p.get("micro", {}).items():
             ws["Plantillas_Micro"].append([p["cliente"], p["producto"], "Sí" if p.get("organico") else "No", k, v])
     azul = PatternFill("solid", fgColor="16324F")
-    anchos = {"Fichas": [10, 45, 32, 9, 15, 10, 10, 60], "Defectos": [10, 7, 34, 70],
+    anchos = {"Fichas": [10, 45, 32, 9, 15, 10, 10, 60], "Defectos": [10, 7, 34, 60, 30, 70],
               "Micro": [10, 14, 30, 45], "Plantillas_Micro": [14, 34, 9, 14, 30]}
     for nombre, w in ws.items():
         for c in w[1]:
@@ -611,12 +619,13 @@ def leer_excel(ruta):
             continue
         fichas[cod] = {"codigo": cod, "producto": r[1], "marca": r[2], "organico": si(r[3]), "revision": r[4],
                        "brix": r[5], "ph": r[6], "archivo": r[7] or r[2], "defectos": [], "micro": []}
-    defs = sorted((r + [""] * 4 for r in filas("Defectos")), key=lambda r: (r[0], _orden(r[1])))
+    defs = sorted((r + [""] * 6 for r in filas("Defectos")), key=lambda r: (r[0], _orden(r[1])))
     for r in defs:
         f = fichas.get(r[0].upper())
         if f and r[2]:
             f["defectos"].append({"clave": "", "parametro": r[2], "parametro_original": r[2], "fruta": "",
-                                  "detalle": "", "limite": r[3]})
+                                  "detalle": "", "limite": r[3], "revisar": r[4] if len(r) > 4 else "",
+                                  "detalle_ficha": r[5] if len(r) > 5 else ""})
     for r in filas("Micro"):
         r += [""] * 4
         f = fichas.get(r[0].upper())
