@@ -1,4 +1,4 @@
-"""COA nuevo (beta) — pestaña del programa y sus ventanas.
+"""Generador COA (oficial desde v3.0) — pestaña del programa y sus ventanas.
 
 Flujo: Cargar PL → (primera vez) elegir ficha por producto → Calidad → Microbiología → Generar PDF + Word.
 """
