@@ -48,7 +48,7 @@ jobs:
           name: GeneradorCOA-${{ github.ref_name }}
           path: |
             dist/GeneradorCOA.exe
-            herramientas/Confiar_Generador_COA.ps1
+            herramientas/Confiar_Generador_COA.bat
       - if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
