@@ -1221,7 +1221,7 @@ class AjustesDialog(tk.Toplevel):
         dc.pack(fill=tk.X, padx=12, pady=4)
         self.v_doc = {}
         for i, (k, etq) in enumerate((("codigo", "Código"), ("version", "Versión"), ("revision", "Revisión"),
-                                       ("vigencia", "Vigencia"))):
+                                       ("vigencia", "Fecha"))):
             ttk.Label(dc, text=etq).grid(row=0, column=i * 2, sticky=tk.E, padx=(8, 3), pady=4)
             v = tk.StringVar(value=a.get(f"doc_{k}", ""))
             ttk.Entry(dc, textvariable=v, width=14).grid(row=0, column=i * 2 + 1, sticky=tk.W, pady=4)

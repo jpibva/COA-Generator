@@ -196,7 +196,7 @@ def texto_control(m):
     """Código / versión / revisión / vigencia del formato (control documental). Vacío = no se imprime."""
     c = m.get("control") or {}
     partes = [("Doc. code", c.get("codigo")), ("Version", c.get("version")), ("Rev.", c.get("revision")),
-              ("Effective", c.get("vigencia"))]
+              ("Date", c.get("vigencia"))]
     return " · ".join(f"{e}: {v}" for e, v in partes if str(v or "").strip())
 
 
