@@ -85,3 +85,22 @@ def test_fmt_resultado():
     assert D.fmt_resultado("Color", "2.5%") == "2.5%"
     assert D.fmt_resultado("Stem", "1") == "1"
     assert D.fmt_resultado("Foreign matter", "None") == "None"
+
+
+def test_texto_por_posicion_ordena_pl_desordenado():
+    """Algunos PL guardan el texto desordenado; se debe leer según la posición en la página."""
+    from coa_pdf import _texto_por_posicion
+
+    class Pagina:
+        def extract_words(self, **kw):
+            w = lambda t, x, y: {"text": t, "x0": x, "top": y}
+            # orden interno revuelto, como en los PL E-10192 / E-10193
+            return [w("63201", 69, 470), w("Product:", 63, 416), w("63091", 69, 327), w("Product:", 63, 284),
+                    w("1.680", 120, 327), w("6.098,s40", 200, 327), w("PEACHES", 110, 284),
+                    w("BERRY", 110, 416), w("240", 120, 470)]
+
+        def extract_text(self, **kw):
+            return ""
+
+    t = _texto_por_posicion(Pagina()).splitlines()
+    assert t == ["Product: PEACHES", "63091 1.680 6.098,40", "Product: BERRY", "63201 240"]

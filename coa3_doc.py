@@ -61,7 +61,8 @@ def vencimientos_pl(pdf_path):
     out = {}
     try:
         with pdfplumber.open(pdf_path) as pdf:
-            texto = "\n".join((p.extract_text(x_tolerance=2, y_tolerance=3) or "") for p in pdf.pages)
+            from coa_pdf import _texto_por_posicion
+            texto = "\n".join(_texto_por_posicion(p) for p in pdf.pages)
         rx = re.compile(r"^(\d{5}(?:-\d+)?)\s+[\d.,]+\s+[\d.,]+\s+[\d.,]+\s+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})"
                         r"(?:\s+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}))?", re.M)
         for m in rx.finditer(texto):

@@ -64,12 +64,40 @@ def _parse_pdf_weight(txt):
     return f"{val:.2f}".rstrip("0").rstrip(".") if val % 1 else str(int(val))
 
 
+def _texto_por_posicion(page, tol=3):
+    """Arma el texto de la página línea por línea según la posición de cada palabra.
+    Algunos PL guardan el texto desordenado por dentro (productos y lotes mezclados);
+    ordenar por altura y luego de izquierda a derecha los deja como se ven en pantalla."""
+    palabras = page.extract_words(x_tolerance=2, y_tolerance=3, keep_blank_chars=False)
+    if not palabras:
+        return page.extract_text(x_tolerance=2, y_tolerance=3) or ""
+    palabras.sort(key=lambda w: (w["top"], w["x0"]))
+    lineas, actual, y_ref = [], [], None
+    for w in palabras:
+        if y_ref is None or abs(w["top"] - y_ref) <= tol:
+            actual.append(w)
+            y_ref = w["top"] if y_ref is None else y_ref
+        else:
+            lineas.append(actual)
+            actual, y_ref = [w], w["top"]
+    if actual:
+        lineas.append(actual)
+    texto = []
+    for l in lineas:
+        t = " ".join(w["text"] for w in sorted(l, key=lambda w: w["x0"]))
+        # la "s" de "Kgs" partida en dos renglones se cuela entre las cifras: 6.098,s40 -> 6.098,40
+        t = re.sub(r"(?<=[\d.,])s(?=\d)", "", t)
+        t = re.sub(r"(?<=\d) s (?=[\d.,]+\b)", " ", t)
+        texto.append(t)
+    return "\n".join(texto)
+
+
 def extract_data_from_pdf(pdf_path):
     data = {"general_info": {}, "products": []}
     with pdfplumber.open(pdf_path) as pdf:
         full_text = ""
         for page in pdf.pages:
-            full_text += (page.extract_text(x_tolerance=2, y_tolerance=3) or "") + "\n"
+            full_text += _texto_por_posicion(page) + "\n"
         patterns = {
             "raw_embarque": r"(?:Boarding|Shipment|Embarque)\s*Nº?\s*([A-ZΕΝ\s-]*\d+)",
             "fecha_embarque": r"(?:Ex-Factory|Date|Fecha|Shipment Date)[:\s]+([0-9]{1,2}[-/][0-9]{1,2}[-/][0-9]{2,4})",
@@ -98,7 +126,7 @@ def extract_data_from_pdf(pdf_path):
         for block in product_blocks[1:]:
             m = re.search(r'^\s*(.*?)\n', block)
             product_name = m.group(1).strip() if m else "Producto Desconocido"
-            uw = re.search(r'Net\s*Weight\s*\(unit\).*?\n\s*([\d,.]+)\s*Kgs', block, re.IGNORECASE | re.DOTALL)
+            uw = re.search(r'Net\s*Weight\s*\(unit\).*?\n\s*([\d,.]+)\s*Kgs?\b', block, re.IGNORECASE | re.DOTALL)
             unit_weight = uw.group(1).replace(',', '.') if uw else "0"
             lot_pat = re.compile(r"^(\d{5}(?:-\d+)?)\s+([\d,.]+)\s+([\d,.]+)\s+([\d,.]+)\s+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})", re.MULTILINE)
             lots = []
