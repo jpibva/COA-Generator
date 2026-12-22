@@ -192,7 +192,7 @@ class COAGeneratorApp:
             messagebox.showinfo("Tema Guardado", f"El tema '{nombre_tema}' se ha guardado como predeterminado.")
     def __init__(self, root):
         self.root = root
-        self.root.title("Generador de Certificados de Análisis (COA)")
+        self.root.title(f"Generador de Certificados de Análisis (COA)  ·  v{APP_VERSION}")
         self.root.geometry("860x800")
         self.root.minsize(700, 600)
 
