@@ -134,3 +134,21 @@ def test_revisor_sugerencias():
     defs = [{"parametro": "Color variation", "parametro_original": "Inmature fruits", "limite": "5%"},
             {"parametro": "Color variation", "parametro_original": "Uncolored Fruits", "limite": "1%"}]
     assert V.etiquetas_de_ficha(defs, "Color variation", ["5%", "1%"]) == "5% (immature); 1% (uncolored)"
+
+
+def test_s_suelta_de_kgs_en_cualquier_posicion():
+    """E-10191: la 's' de 'Kgs' quedó antes del número ('s2.116,80') y se perdía el lote."""
+    from coa_pdf import _texto_por_posicion
+
+    class Pagina:
+        def extract_words(self, **kw):
+            w = lambda t, x, y: {"text": t, "x0": x, "top": y}
+            return [w("62931", 69, 327), w("560", 120, 327), w("1.780,80", 200, 327), w("s2.116,80", 280, 327),
+                    w("20/10/2026", 380, 327), w("62921", 69, 338), w("280", 120, 338), w("890,40s", 200, 338),
+                    w("s", 250, 338), w("1.058,40", 280, 338), w("19/10/2026", 380, 338)]
+
+        def extract_text(self, **kw):
+            return ""
+
+    assert _texto_por_posicion(Pagina()).splitlines() == [
+        "62931 560 1.780,80 2.116,80 20/10/2026", "62921 280 890,40 1.058,40 19/10/2026"]

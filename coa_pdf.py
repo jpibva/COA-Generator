@@ -85,9 +85,14 @@ def _texto_por_posicion(page, tol=3):
     texto = []
     for l in lineas:
         t = " ".join(w["text"] for w in sorted(l, key=lambda w: w["x0"]))
-        # la "s" de "Kgs" partida en dos renglones se cuela entre las cifras: 6.098,s40 -> 6.098,40
-        t = re.sub(r"(?<=[\d.,])s(?=\d)", "", t)
-        t = re.sub(r"(?<=\d) s (?=[\d.,]+\b)", " ", t)
+        # La "s" de "Kgs" partida en dos renglones se cuela en la fila de un lote, en cualquier posición:
+        # 6.098,s40 / s2.116,80 / 1.780,80s / "1.780,80 s 2.116,80". Solo se limpia en filas que parten
+        # con un número (lotes), para no tocar nombres de producto.
+        if re.match(r"\d", t):
+            t = re.sub(r"(?<![A-Za-z])s(?=[\d.,])", "", t)
+            t = re.sub(r"(?<=[\d.,])s(?![A-Za-z])", "", t)
+            t = re.sub(r"(?<=\s)s(?=\s)", "", t)
+            t = re.sub(r"\s{2,}", " ", t)
         texto.append(t)
     return "\n".join(texto)
 
