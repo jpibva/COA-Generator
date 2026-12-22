@@ -244,15 +244,23 @@ def filas_calidad(m):
         filas.append(("pH", m["ph"].get("limite", ""), m["ph"].get("resultado", "")))
     for c in m["calidad"]:
         if str(c.get("resultado", "")).strip():
-            filas.append((c["parametro"], c.get("limite", ""), fmt_resultado(c["parametro"], c["resultado"])))
+            filas.append((c["parametro"], c.get("limite", ""), fmt_resultado(c["parametro"], c["resultado"], c.get("limite", ""))))
     return filas
 
 
-def fmt_resultado(parametro, res):
-    """Normaliza un resultado de calidad: '0.00 %' -> '0%', '1,30%' -> '1.3%', '12º' (Brix) -> '12'."""
+def es_porcentaje(limite):
+    """Un parámetro se mide en % si su límite lo dice."""
+    return "%" in str(limite or "")
+
+
+def fmt_resultado(parametro, res, limite=""):
+    """Normaliza un resultado de calidad: '0.00 %' -> '0%', '1,30%' -> '1.3%', '12º' (Brix) -> '12'.
+    Si el límite está en % y el resultado es solo un número, le agrega el %."""
     t = str(res or "").strip()
     if not t:
         return t
+    if es_porcentaje(limite) and re.fullmatch(r"[<>≤≥]?\s*\d+(?:[.,]\d+)?", t):
+        t += "%"
     if "brix" in str(parametro).lower():
         t = re.sub(r"\s*[º°˚]\s*$", "", t)
     mm = re.fullmatch(r"([<>≤≥]?)\s*(\d+(?:[.,]\d+)?)\s*%", t)

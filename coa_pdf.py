@@ -115,6 +115,9 @@ def extract_data_from_pdf(pdf_path):
         match_ex = re.search(r"Ex-Factory[:\s]+([0-9]{1,2}[-/][0-9]{1,2}[-/][0-9]{2,4})", full_text, re.IGNORECASE)
         if match_ex:
             data["general_info"]["fecha_embarque"] = match_ex.group(1).strip()        
+        tp = re.search(r"Total\s*Packing\s*:?\s*([\d.,]+)", full_text, re.IGNORECASE)
+        if tp:
+            data["general_info"]["total_cajas_pl"] = _parse_pdf_boxes(tp.group(1))
         data["general_info"]["embarque"] = format_shipment_number(
             data["general_info"].get("raw_embarque", ""))
 

@@ -104,3 +104,11 @@ def test_texto_por_posicion_ordena_pl_desordenado():
 
     t = _texto_por_posicion(Pagina()).splitlines()
     assert t == ["Product: PEACHES", "63091 1.680 6.098,40", "Product: BERRY", "63201 240"]
+
+
+def test_porcentaje_segun_limite():
+    import coa3_doc as D
+    assert D.es_porcentaje("3%") and not D.es_porcentaje("1 unit / 1 lb")
+    assert D.fmt_resultado("Color", "0", "2%") == "0%"
+    assert D.fmt_resultado("Color", "1,5", "2%") == "1.5%"
+    assert D.fmt_resultado("Stem", "0", "1 unit") == "0"

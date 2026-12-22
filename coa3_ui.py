@@ -45,6 +45,14 @@ def _centrar(win, parent, w, h):
 # PESTAÑA
 # =====================================================================
 
+
+def _miles_es(x):
+    """Número con punto de miles, como se lee en Chile: 4560 -> '4.560'."""
+    try:
+        return f"{float(x):,.0f}".replace(",", ".")
+    except (TypeError, ValueError):
+        return str(x)
+
 class TabCOANuevo(ttk.Frame):
     def __init__(self, parent, root):
         super().__init__(parent)
@@ -121,7 +129,7 @@ class TabCOANuevo(ttk.Frame):
         sb = ttk.Scrollbar(cuerpo, orient=tk.VERTICAL, command=self.tree.yview)
         sb.pack(side=tk.LEFT, fill=tk.Y, pady=6)
         self.tree.configure(yscrollcommand=sb.set)
-        self.tree.bind("<Double-1>", lambda e: self.elegir_ficha())
+        self.tree.bind("<Double-1>", self._doble_clic)
 
         bot = ttk.Frame(self)
         bot.pack(fill=tk.X, padx=12, pady=(4, 12))
@@ -176,6 +184,24 @@ class TabCOANuevo(ttk.Frame):
         self.formatos = {p: _detect_micro_format(cliente, p) for p in self.productos}
         self.lbl_pl.configure(text=os.path.basename(path), foreground="black")
         self._refrescar()
+        if self.tree.get_children():
+            self.tree.selection_set(self.tree.get_children()[0])
+        n_lotes = sum(len(v) for v in self.lotes.values())
+        cajas = sum(l["cajas"] for v in self.lotes.values() for l in v)
+        resumen = f"PL leído: {len(self.productos)} producto(s), {n_lotes} lote(s), {_miles_es(cajas)} cajas."
+        total_pl = info.get("total_cajas_pl")
+        try:
+            total_pl = float(total_pl) if total_pl not in (None, "") else None
+        except ValueError:
+            total_pl = None
+        if total_pl is not None and abs(total_pl - cajas) > 0.5:
+            messagebox.showwarning(
+                "Revisar PL", f"El PL dice {_miles_es(total_pl)} cajas en total, pero leí {_miles_es(cajas)}.\n\n"
+                "Puede que falte un lote o un producto. Revisa con 🗂 Lotes… antes de generar.", parent=self)
+            self.lbl_estado.configure(text=resumen + f" ⚠ El PL dice {_miles_es(total_pl)}.", foreground="#B45309")
+        else:
+            self.lbl_estado.configure(text=resumen + (" ✔ Cuadra con el total del PL." if total_pl else ""),
+                                      foreground="#15803D" if total_pl else "gray")
         prev = R.leer_borrador(R.clave_borrador(self.vars_emb["embarque"].get(), self.productos))
         if prev and messagebox.askyesno(
                 "Borrador", f"Hay trabajo guardado de este embarque ({prev.get('guardado', '')}"
@@ -184,7 +210,8 @@ class TabCOANuevo(ttk.Frame):
             self._cargar_estado(prev, solo_trabajo=True)
         faltan = [p for p in self.productos if not self.store.ficha_de(p)]
         if faltan:
-            self.lbl_estado.configure(text=f"{len(faltan)} producto(s) sin ficha: doble clic para elegirla.",
+            self.lbl_estado.configure(text=self.lbl_estado.cget("text") +
+                                      f"  {len(faltan)} sin ficha: doble clic en su ficha para elegirla.",
                                       foreground="#B45309")
             if len(self.productos) == 1:
                 self.tree.selection_set(self.tree.get_children()[0])
@@ -257,14 +284,38 @@ class TabCOANuevo(ttk.Frame):
             f = self.store.ficha_de(p)
             cajas = sum(l["cajas"] for l in self.lotes.get(p, []))
             cal = "✔" if self.calidad.get(p) else "—"
-            mic = "✔" if self.micro.get(p) else "—"
+            mic = self._avance_micro(p)
             fic = (f"{f['codigo']} · {f.get('producto', '')[:30]}" if f else
                    "Sin ficha (manual)" if p in self.sin_ficha else "⚠ elegir ficha")
-            self.tree.insert("", tk.END, iid=str(i), values=(p, len(self.lotes.get(p, [])), D._miles(cajas), fic,
+            self.tree.insert("", tk.END, iid=str(i), values=(p, len(self.lotes.get(p, [])), _miles_es(cajas), fic,
                                                             self.formatos.get(p, ""), cal, mic))
         if sel and self.tree.exists(sel[0]):
             self.tree.selection_set(sel)
         self._autoguardar()
+
+    def _avance_micro(self, p):
+        """'✔' si todos los lotes tienen micro, '2/4' si faltan, '—' si no hay nada."""
+        lotes = [str(l["lote"]) for l in self.lotes.get(p, [])]
+        hechos = sum(1 for l in lotes if any(str(v).strip() for v in (self.micro.get(p) or {}).get(l, {}).values()))
+        if not hechos:
+            return "—"
+        return "✔" if hechos >= len(lotes) else f"{hechos}/{len(lotes)}"
+
+    def _doble_clic(self, event):
+        """Doble clic sobre una celda abre lo de esa columna (lotes, ficha, formato, calidad o micro)."""
+        fila = self.tree.identify_row(event.y)
+        if not fila:
+            return
+        self.tree.selection_set(fila)
+        col = self.tree.identify_column(event.x)
+        accion = {"#2": self.editar_lotes, "#3": self.editar_lotes, "#4": self.elegir_ficha,
+                  "#5": self.elegir_formato, "#6": self.abrir_calidad, "#7": self.abrir_micro}.get(col)
+        if accion is None:
+            p = self._producto_sel()
+            accion = (self.elegir_ficha if not (self.store.ficha_de(p) or p in self.sin_ficha) else
+                      self.editar_lotes if not self.lotes.get(p) else
+                      self.abrir_calidad if not self.calidad.get(p) else self.abrir_micro)
+        accion()
 
     # ------------------------------------------------------------ borradores (se guardan solos)
     def _estado(self):
@@ -299,7 +350,10 @@ class TabCOANuevo(ttk.Frame):
                 self.pl_path = d.get("pl_path", "")
                 self.productos = list(d.get("productos", []))
                 self.formatos = dict(d.get("formatos", {}))
-            self.lotes.update({p: l for p, l in d.get("lotes", {}).items() if p in self.productos})
+            if solo_trabajo:
+                self._mezclar_lotes(d.get("lotes", {}))
+            else:
+                self.lotes.update({p: l for p, l in d.get("lotes", {}).items() if p in self.productos})
             self.calidad = {p: c for p, c in d.get("calidad", {}).items() if p in self.productos}
             self.micro = {p: m for p, m in d.get("micro", {}).items() if p in self.productos}
             self.opciones = {p: o for p, o in d.get("opciones", {}).items() if p in self.productos}
@@ -310,6 +364,28 @@ class TabCOANuevo(ttk.Frame):
         finally:
             self._cargando = False
         self._refrescar()
+
+    def _mezclar_lotes(self, lotes_borrador):
+        """Al recuperar un borrador sobre un PL recién leído, los lotes del PL mandan.
+        Del borrador se toman los cambios hechos a mano solo si tiene exactamente los mismos lotes;
+        si el PL trae lotes que el borrador no tenía (por ejemplo, un borrador guardado con una
+        lectura incompleta), se usan los del PL y se avisa."""
+        distintos = []
+        for p, previos in lotes_borrador.items():
+            if p not in self.productos or not previos:
+                continue
+            actuales = self.lotes.get(p) or []
+            if not actuales:
+                self.lotes[p] = previos
+                continue
+            if sorted(str(l["lote"]) for l in previos) == sorted(str(l["lote"]) for l in actuales):
+                self.lotes[p] = previos
+            else:
+                distintos.append(p)
+        if distintos:
+            messagebox.showinfo(
+                "Borrador", "El PL trae lotes distintos a los del borrador en:\n• " + "\n• ".join(distintos) +
+                "\n\nSe usaron los lotes del PL. Calidad, micro y opciones sí se recuperaron.", parent=self)
 
     def abrir_borradores(self):
         dlg = BorradoresDialog(self)
@@ -1116,7 +1192,8 @@ class CalidadDialog(tk.Toplevel):
         bb.pack(fill=tk.X, padx=12, pady=8)
         ttk.Button(bb, text="+ Parámetro", command=lambda: self._fila("", "", "")).pack(side=tk.LEFT)
         ttk.Button(bb, text="📚 Cargar estándar de una ficha…", command=self._elegir_ficha).pack(side=tk.LEFT, padx=6)
-        ttk.Button(bb, text="Vacíos = 0.00 %", command=self._ceros).pack(side=tk.LEFT)
+        ttk.Button(bb, text="Vacíos = 0", command=self._ceros).pack(side=tk.LEFT)
+        ttk.Label(bb, text="El % se agrega solo cuando el límite está en %.", foreground="gray").pack(side=tk.LEFT, padx=8)
         ttk.Button(bb, text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
         ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
         _centrar(self, parent, 920, 620)
@@ -1178,12 +1255,15 @@ class CalidadDialog(tk.Toplevel):
         er.grid(row=r, column=2, padx=4, pady=2)
         fila = {"vn": vn, "vl": vl, "vr": vr, "er": er, "orig": orig if orig is not None else limite,
                 "borrada": False, "widgets": [en, el, er]}
+        er.bind("<FocusOut>", lambda e, f=fila: self._completar_pct(f))
+        b0 = ttk.Button(self.sf, text="0", width=2, command=lambda f=fila: self._cero(f))
+        b0.grid(row=r, column=3, padx=(2, 0))
         bx = ttk.Button(self.sf, text="✕", width=2, command=lambda f=fila: (self._borrar(f), self._nav()))
-        bx.grid(row=r, column=3, padx=2)
-        fila["widgets"].append(bx)
+        bx.grid(row=r, column=4, padx=2)
+        fila["widgets"] += [b0, bx]
         if orig is not None and orig != limite:
             lb = ttk.Label(self.sf, text="promedio", foreground="#16324F")
-            lb.grid(row=r, column=4, sticky=tk.W)
+            lb.grid(row=r, column=5, sticky=tk.W)
             fila["widgets"].append(lb)
         self.filas.append(fila)
         return fila
@@ -1193,11 +1273,24 @@ class CalidadDialog(tk.Toplevel):
         for w in fila["widgets"]:
             w.grid_forget()
 
+    @staticmethod
+    def _cero_de(fila):
+        """'0%' si el límite del parámetro está en %, si no '0'."""
+        return "0%" if D.es_porcentaje(fila["vl"].get()) else "0"
+
+    def _cero(self, fila):
+        fila["vr"].set(self._cero_de(fila))
+
+    def _completar_pct(self, fila):
+        r = fila["vr"].get().strip()
+        if r and D.es_porcentaje(fila["vl"].get()) and re.fullmatch(r"[<>]?\s*\d+(?:[.,]\d+)?", r):
+            fila["vr"].set(r + "%")
+
     def _ceros(self):
         for f in self.filas:
             n = f["vn"].get().strip()
-            if not f["borrada"] and n and n not in ("°Brix", "pH") and not f["vr"].get().strip():
-                f["vr"].set("0.00 %")
+            if not f["borrada"] and n and n.lower() not in ("°brix", "brix", "ph") and not f["vr"].get().strip():
+                f["vr"].set(self._cero_de(f))
 
     def _ok(self):
         filas, brix, ph, orden = [], {}, {}, []
