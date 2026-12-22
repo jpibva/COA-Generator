@@ -679,7 +679,12 @@ def promedio_limite(texto):
     """
     if not texto or ";" not in texto:
         return texto, False
-    partes = [p.split(":", 1)[1].strip() if ":" in p else p.strip() for p in texto.split(";")]
+    crudas = [p.strip() for p in texto.split(";") if p.strip()]
+    # Solo es una mezcla si CADA valor trae el ingrediente adelante ("Blueberries: 3%").
+    # "3% (light/dark); 0% (green)" o "10%; 3%" son sub-criterios de UNA fruta: no se promedian.
+    if len(crudas) < 2 or not all(re.match(r"[^:;\d%]+:\s*\S", p) for p in crudas):
+        return texto, False
+    partes = [p.split(":", 1)[1].strip() for p in crudas]
     partes = [p for p in partes if p and not re.fullmatch(r"n\.?\s*a\.?", p, re.I)]
     if not partes:
         return texto, False

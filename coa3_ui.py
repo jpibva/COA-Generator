@@ -145,6 +145,15 @@ class TabCOANuevo(ttk.Frame):
         if not self.store.fichas:
             self.lbl_estado.configure(
                 text="No hay fichas cargadas: usa 📚 Fichas → Agregar fichas desde carpeta.", foreground="#B45309")
+        elif not self.lbl_estado.cget("text"):
+            try:
+                import coa3_revisor as V
+                n = len(V.revisar_base(self.store))
+                if n:
+                    self.lbl_estado.configure(text=f"🧠 {n} límites de fichas para revisar: 📚 Fichas → Revisar límites.",
+                                              foreground="#16324F")
+            except Exception:
+                pass
 
     # ------------------------------------------------------------ PL / manual
     def cargar_pl(self):
@@ -1265,6 +1274,18 @@ class CalidadDialog(tk.Toplevel):
             lb = ttk.Label(self.sf, text="promedio", foreground="#16324F")
             lb.grid(row=r, column=5, sticky=tk.W)
             fila["widgets"].append(lb)
+        try:
+            import coa3_revisor as V
+            _, motivos = V.analizar(nombre, orig if orig is not None else limite, es_mezcla=bool(orig and orig != limite))
+        except Exception:
+            motivos = []
+        if motivos and limite:
+            lw = ttk.Label(self.sf, text="⚠ revisar", foreground="#B45309")
+            lw.grid(row=r, column=6, sticky=tk.W)
+            lw.bind("<Button-1>", lambda e, m="; ".join(motivos): messagebox.showinfo(
+                "Límite para revisar", m + "\n\nCorrígelo aquí para este COA, o en 📚 Fichas → Revisar límites "
+                "para que quede bien en la base.", parent=self))
+            fila["widgets"].append(lw)
         self.filas.append(fila)
         return fila
 
@@ -1661,6 +1682,187 @@ class ReglasDialog(tk.Toplevel):
 # FICHAS TÉCNICAS
 # =====================================================================
 
+
+class RevisorDialog(tk.Toplevel):
+    """Revisa los límites de la base de fichas y propone correcciones. Nada cambia hasta que se aplica."""
+
+    COLS = (("codigo", "Ficha", 70), ("producto", "Producto", 170), ("parametro", "Parámetro", 140),
+            ("limite", "Límite actual", 230), ("sugerencia", "Sugerencia", 230), ("motivo", "Motivo", 260))
+
+    def __init__(self, parent, store):
+        super().__init__(parent)
+        import coa3_revisor as V
+        self.V, self.store = V, store
+        self.title("Revisar límites de las fichas")
+        self.transient(parent)
+        self.grab_set()
+        self.cambios = 0
+        ttk.Label(self, wraplength=1050, justify=tk.LEFT, text=(
+            "Estos límites probablemente quedaron mal al leer las fichas: valores sin etiqueta, texto en español, "
+            "comillas raras o textos muy largos. Revisa la sugerencia, corrígela abajo si hace falta y aplícala. "
+            "Nada cambia en la base hasta que aplicas. Si un límite está bien así, márcalo y no vuelve a aparecer.")
+        ).pack(anchor=tk.W, padx=12, pady=(10, 4))
+        fb = ttk.Frame(self)
+        fb.pack(fill=tk.X, padx=12)
+        ttk.Label(fb, text="Buscar:").pack(side=tk.LEFT)
+        self.var_buscar = tk.StringVar()
+        ttk.Entry(fb, textvariable=self.var_buscar, width=28).pack(side=tk.LEFT, padx=4)
+        ttk.Label(fb, text="Motivo:").pack(side=tk.LEFT, padx=(10, 2))
+        self.var_motivo = tk.StringVar(value="Todos")
+        self.cb_motivo = ttk.Combobox(fb, textvariable=self.var_motivo, state="readonly", width=44)
+        self.cb_motivo.pack(side=tk.LEFT)
+        self.lbl_n = ttk.Label(fb, foreground="gray")
+        self.lbl_n.pack(side=tk.RIGHT)
+        cuerpo = ttk.Frame(self)
+        cuerpo.pack(fill=tk.BOTH, expand=True, padx=12, pady=6)
+        self.tree = ttk.Treeview(cuerpo, columns=[c[0] for c in self.COLS], show="headings", height=16)
+        for c, t, w in self.COLS:
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, minwidth=50, stretch=c in ("limite", "sugerencia", "motivo"))
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb = ttk.Scrollbar(cuerpo, orient=tk.VERTICAL, command=self.tree.yview)
+        sb.pack(side=tk.LEFT, fill=tk.Y)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.tag_configure("sin", foreground="#B45309")
+        det = ttk.LabelFrame(self, text=" Fila seleccionada ")
+        det.pack(fill=tk.X, padx=12, pady=4)
+        self.lbl_det = ttk.Label(det, foreground="gray", wraplength=1040, justify=tk.LEFT)
+        self.lbl_det.pack(anchor=tk.W, padx=8, pady=(4, 2))
+        fe = ttk.Frame(det)
+        fe.pack(fill=tk.X, padx=8, pady=(0, 6))
+        ttk.Label(fe, text="Nuevo límite:").pack(side=tk.LEFT)
+        self.var_nuevo = tk.StringVar()
+        ttk.Entry(fe, textvariable=self.var_nuevo, width=90).pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
+        ttk.Button(fe, text="✔ Aplicar este", command=self._aplicar_uno).pack(side=tk.LEFT)
+        bb = ttk.Frame(self)
+        bb.pack(fill=tk.X, padx=12, pady=(2, 10))
+        ttk.Button(bb, text="✔ Aplicar sugerencias a los seleccionados", command=self._aplicar_sel).pack(side=tk.LEFT)
+        ttk.Button(bb, text="Seleccionar iguales", command=self._sel_iguales).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bb, text="🔎 Buscar etiquetas en los PDF", command=self._buscar_pdf).pack(side=tk.LEFT)
+        ttk.Button(bb, text="Está bien así", command=self._ok).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bb, text="Cerrar", command=self.destroy).pack(side=tk.RIGHT)
+        self.lbl_prog = ttk.Label(bb, foreground="gray")
+        self.lbl_prog.pack(side=tk.RIGHT, padx=8)
+        self.tree.bind("<<TreeviewSelect>>", self._al_seleccionar)
+        self.var_buscar.trace_add("write", lambda *a: self._llenar())
+        self.cb_motivo.bind("<<ComboboxSelected>>", lambda e: self._llenar())
+        self._calcular()
+        _centrar(self, parent, 1100, 640)
+
+    # -------------------------------------------------------------- datos
+    def _calcular(self):
+        self.items = self.V.revisar_base(self.store)
+        motivos = sorted({m.split(" (")[0].split(":")[0] for h in self.items for m in h["motivo"].split("; ")})
+        self.cb_motivo.configure(values=["Todos"] + motivos)
+        self._llenar()
+
+    def _visibles(self):
+        q, mot = S.fold(self.var_buscar.get().strip()), self.var_motivo.get()
+        for i, h in enumerate(self.items):
+            if mot != "Todos" and mot not in h["motivo"]:
+                continue
+            if q and q not in S.fold(" ".join((h["codigo"], h["producto"], h["parametro"], h["limite"]))):
+                continue
+            yield i, h
+
+    def _llenar(self):
+        self.tree.delete(*self.tree.get_children())
+        n = 0
+        for i, h in self._visibles():
+            self.tree.insert("", tk.END, iid=str(i), tags=() if h["sugerencia"] else ("sin",),
+                             values=(h["codigo"], h["producto"][:40], h["parametro"], h["limite"],
+                                     h["sugerencia"] or "— escribir a mano —", h["motivo"]))
+            n += 1
+        self.lbl_n.configure(text=f"{n} de {len(self.items)} límites para revisar")
+
+    def _sel(self):
+        return [self.items[int(i)] for i in self.tree.selection()]
+
+    def _al_seleccionar(self, _e=None):
+        sel = self._sel()
+        if len(sel) == 1:
+            h = sel[0]
+            self.lbl_det.configure(text=f"{h['codigo']} · {h['producto']} · {h['parametro']}\n"
+                                        f"Motivo: {h['motivo']}" +
+                                        (f"\nEn la ficha: {h['detalle'][:300]}" if h.get("detalle") else ""))
+            self.var_nuevo.set(h["sugerencia"] or h["limite"])
+        else:
+            self.lbl_det.configure(text=f"{len(sel)} filas seleccionadas." if sel else "")
+
+    # -------------------------------------------------------------- acciones
+    def _guardar(self, cambios):
+        aviso = self.V.aplicar(self.store, cambios)
+        if aviso:
+            messagebox.showwarning("Base de fichas", aviso, parent=self)
+        self.cambios += len(cambios)
+        hechos = {(c, p) for c, p, _ in cambios}
+        self.items = [h for h in self.items if (h["codigo"], h["parametro"]) not in hechos]
+        self._llenar()
+        self.lbl_prog.configure(text=f"{self.cambios} corrección(es) guardadas en Base_Fichas.xlsx")
+
+    def _aplicar_uno(self):
+        sel = self._sel()
+        nuevo = self.var_nuevo.get().strip()
+        if len(sel) != 1 or not nuevo:
+            messagebox.showinfo("Revisar", "Selecciona una fila y escribe el nuevo límite.", parent=self)
+            return
+        h = sel[0]
+        cambios = [(h["codigo"], h["parametro"], nuevo)]
+        iguales = [x for x in self.items if x is not h and x["parametro"] == h["parametro"] and x["limite"] == h["limite"]]
+        if iguales and messagebox.askyesno(
+                "Revisar", f"Hay {len(iguales)} ficha(s) más con el mismo límite en '{h['parametro']}':\n"
+                f"{h['limite']}\n\n¿Les aplico el mismo cambio?", parent=self):
+            cambios += [(x["codigo"], x["parametro"], nuevo) for x in iguales]
+        self._guardar(cambios)
+
+    def _aplicar_sel(self):
+        sel = [h for h in self._sel() if h["sugerencia"]]
+        if not sel:
+            messagebox.showinfo("Revisar", "Selecciona filas que tengan sugerencia (las naranjas se escriben a mano).",
+                                parent=self)
+            return
+        self._guardar([(h["codigo"], h["parametro"], h["sugerencia"]) for h in sel])
+
+    def _sel_iguales(self):
+        sel = self._sel()
+        if not sel:
+            return
+        claves = {(h["parametro"], h["limite"]) for h in sel}
+        ids = [iid for iid in self.tree.get_children()
+               if (self.items[int(iid)]["parametro"], self.items[int(iid)]["limite"]) in claves]
+        self.tree.selection_set(ids)
+
+    def _ok(self):
+        sel = self._sel()
+        if not sel:
+            return
+        self.V.marcar_ok(sel)
+        ids = {id(h) for h in sel}
+        self.items = [h for h in self.items if id(h) not in ids]
+        self._llenar()
+
+    def _buscar_pdf(self):
+        pend = [h for h in (self._sel() or [h for _, h in self._visibles()])
+                if not h["sugerencia"] and "sin etiqueta" in h["motivo"]]
+        if not pend:
+            messagebox.showinfo("Revisar", "No hay filas 'sin etiqueta' sin sugerencia en la selección.", parent=self)
+            return
+
+        def trabajo():
+            encontrados = 0
+            for n, h in enumerate(pend, 1):
+                self.after(0, lambda n=n: self.lbl_prog.configure(text=f"Leyendo fichas… {n}/{len(pend)}"))
+                sug = self.V.etiquetas_desde_pdf(self.store, h["codigo"], h["parametro"], h["limite"])
+                if sug:
+                    h["sugerencia"] = sug
+                    h["motivo"] = h["motivo"].replace("escribe a qué corresponde cada uno",
+                                                      "etiquetas tomadas del PDF de la ficha")
+                    encontrados += 1
+            self.after(0, lambda: (self._llenar(), self.lbl_prog.configure(
+                text=f"Etiquetas encontradas en {encontrados} de {len(pend)} fichas.")))
+
+        threading.Thread(target=trabajo, daemon=True).start()
+
 class FichasDialog(tk.Toplevel):
     def __init__(self, parent, store):
         super().__init__(parent)
@@ -1679,6 +1881,7 @@ class FichasDialog(tk.Toplevel):
         ttk.Button(bar, text="🔄 Recargar Excel", command=self._recargar).pack(side=tk.LEFT, padx=4)
         ttk.Button(bar, text="➕ Agregar fichas nuevas desde carpeta", command=self._actualizar).pack(side=tk.LEFT)
         ttk.Button(bar, text="Importar plantillas…", command=self._plantillas).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bar, text="🧠 Revisar límites…", command=self._revisar).pack(side=tk.LEFT)
         ttk.Label(self, text="La base maestra es COA3\\Base_Fichas.xlsx: puedes corregirla a mano (guárdala y ciérrala "
                              "antes de generar). Al agregar fichas nuevas solo se leen los PDF cuyo código no está en "
                              "el Excel.", foreground="gray", wraplength=860).pack(anchor=tk.W, padx=12)
@@ -1712,6 +1915,12 @@ class FichasDialog(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self._cerrar)
         self._llenar()
         _centrar(self, parent, 900, 600)
+
+    def _revisar(self):
+        dlg = RevisorDialog(self, self.store)
+        self.wait_window(dlg)
+        if dlg.cambios:
+            self._llenar()
 
     def _llenar(self):
         self.lbl.configure(text=f"{len(self.store.fichas)} fichas · actualizado {self.store.actualizado or '—'}")

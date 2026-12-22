@@ -112,3 +112,25 @@ def test_porcentaje_segun_limite():
     assert D.fmt_resultado("Color", "0", "2%") == "0%"
     assert D.fmt_resultado("Color", "1,5", "2%") == "1.5%"
     assert D.fmt_resultado("Stem", "0", "1 unit") == "0"
+
+
+def test_no_promedia_subcriterios_de_una_fruta():
+    """'3% (light/dark); 0% (green)' son dos criterios del arándano, no ingredientes de un mix."""
+    assert S.promedio_limite("3% (light/dark); 0% (green)") == ("3% (light/dark); 0% (green)", False)
+    assert S.promedio_limite("10%; 3%") == ("10%; 3%", False)
+    assert S.promedio_limite("Blueberries: 2%; Raspberries: 3%") == ("2.5%", True)
+
+
+def test_revisor_sugerencias():
+    import coa3_revisor as V
+    sug, mot = V.analizar("Overmature / crushed", "10%; 3%")
+    assert sug == "10% (overmature); 3% (crushed)" and mot
+    sug, mot = V.analizar("Extraneous vegetable matter", "1 unit 1/16´´sq")
+    assert sug == "1 unit 1/16″ sq"
+    sug, mot = V.analizar("Stem", "Máximo 1 unidad por caja")
+    assert "per case" in sug and "Max." in sug
+    assert V.analizar("Color variation", "3%") == ("3%", [])
+    assert V.analizar("Mould damage", "A: 1%; B: 2%", es_mezcla=True)[1] == []
+    defs = [{"parametro": "Color variation", "parametro_original": "Inmature fruits", "limite": "5%"},
+            {"parametro": "Color variation", "parametro_original": "Uncolored Fruits", "limite": "1%"}]
+    assert V.etiquetas_de_ficha(defs, "Color variation", ["5%", "1%"]) == "5% (immature); 1% (uncolored)"
