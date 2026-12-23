@@ -7,6 +7,7 @@ dice el motivo, y nada cambia en la base hasta que el usuario aplica la correcci
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 
@@ -44,6 +45,83 @@ def _clave(codigo, parametro, limite):
     return f"{codigo}|{parametro}|{limite}"
 
 
+def esta_ok(codigo, parametro, limite):
+    return _clave(codigo, parametro, limite) in _leer_ok()
+
+
+def desmarcar_ok(items):
+    ok = _leer_ok() - {_clave(h["codigo"], h["parametro"], h["limite"]) for h in items}
+    os.makedirs(os.path.dirname(F_OK), exist_ok=True)
+    with open(F_OK, "w", encoding="utf-8") as fh:
+        json.dump(sorted(ok), fh, ensure_ascii=False, indent=0)
+
+
+# ---------------------------------------------------------------- límites con varios valores
+_UN_PCT = r"(?:max\.?|[<>≤≥])?\s*\d+(?:[.,]\d+)?\s*%"
+_PEGADOS = re.compile(rf"(?:{_UN_PCT}\s*){{2,}}", re.IGNORECASE)
+
+
+def partir(limite):
+    """'5%; 1%' -> ['5%', '1%']. También separa los valores pegados: '5% 0%' -> ['5%', '0%']."""
+    partes = [p.strip() for p in re.split(r"[;\n]", limite or "") if p.strip()]
+    if len(partes) == 1 and _PEGADOS.fullmatch(partes[0]):
+        partes = [p.strip() for p in re.findall(_UN_PCT, partes[0], re.IGNORECASE)]
+    return partes
+
+
+def valores_de(limite):
+    """Separa un límite en sus valores: [{'texto', 'valor', 'unidad', 'etiqueta'}].
+
+    'valor' es None si no se puede calcular con él (fracciones, texto). 'None' cuenta como 0.
+    """
+    out = []
+    for p in partir(limite):
+        etq = ""
+        m = re.match(r"([^:;\d%]+):\s*(.+)", p)
+        if m:
+            etq, p = m.group(1).strip(), m.group(2).strip()
+        m = re.search(r"\(([^)]*)\)\s*$", p)
+        if m:
+            etq, p = etq or m.group(1).strip(), p[:m.start()].strip()
+        valor, unidad = None, ""
+        if re.fullmatch(r"none|ningun[oa]", p, re.IGNORECASE):
+            valor = 0.0
+        else:
+            m = re.fullmatch(r"(?:max\.?|min\.?|[<>≤≥])?\s*(\d+(?:[.,]\d+)?)\s*([^\d]*)", p, re.IGNORECASE)
+            if m:
+                valor, unidad = float(m.group(1).replace(",", ".")), m.group(2).strip()
+        out.append({"texto": p, "valor": valor, "unidad": unidad, "etiqueta": etq})
+    return out
+
+
+def promediar(textos, redondear=True):
+    """Promedio de una lista de valores escritos ('5%', '1%'). Devuelve (texto, error)."""
+    vals = [v for t in textos if (t or "").strip() for v in valores_de(t)]
+    if not vals:
+        return "", "No hay valores marcados."
+    malos = [v["texto"] for v in vals if v["valor"] is None]
+    if malos:
+        return "", "No se puede promediar: " + ", ".join(malos)
+    unidades = {v["unidad"].lower().rstrip(".") for v in vals if v["unidad"]}
+    if any(v["valor"] and not v["unidad"] for v in vals) and unidades:
+        unidades.add("(sin unidad)")
+    if len(unidades) > 1:
+        return "", "Tienen unidades distintas (" + ", ".join(sorted(unidades)) + "): no se pueden promediar."
+    prom = sum(v["valor"] for v in vals) / len(vals)
+    prom = math.floor(prom * 2 + 0.5) / 2 if redondear else round(prom, 2)
+    num = f"{prom:.2f}".rstrip("0").rstrip(".")
+    u = next((v["unidad"] for v in vals if v["unidad"]), "")
+    pre = {(re.match(r"max\.?|[<>≤≥]", v["texto"], re.IGNORECASE) or [""])[0].lower().rstrip(".") for v in vals}
+    pre = pre.pop() if len(pre) == 1 else ""
+    pre = "Max. " if pre == "max" else pre
+    return pre + num + (u if u.startswith("%") or not u else " " + u), ""
+
+
+def con_etiquetas(pares):
+    """[('5%', 'immature'), ('1%', 'uncolored')] -> '5% (immature); 1% (uncolored)'."""
+    return "; ".join(f"{v.strip()} ({e.strip()})" if (e or "").strip() else v.strip() for v, e in pares if v.strip())
+
+
 def marcar_ok(items):
     """Recuerda que estos límites están bien tal como están (no se vuelven a mostrar)."""
     ok = _leer_ok()
@@ -55,7 +133,9 @@ def marcar_ok(items):
 
 def _nombres_del_parametro(parametro):
     """'Overmature / crushed' -> ['overmature', 'crushed']."""
-    return [x.strip().lower() for x in re.split(r"\s*/\s*|\s+and\s+|\s*,\s*", parametro or "") if x.strip()]
+    m = re.search(r"\(([^)]*/[^)]*)\)", parametro or "")       # 'Damage (mechanical / sun)' -> mechanical, sun
+    texto = m.group(1) if m else parametro or ""
+    return [x.strip().lower() for x in re.split(r"\s*/\s*|\s+and\s+|\s*,\s*", texto) if x.strip()]
 
 
 def analizar(parametro, limite, revisar="", es_mezcla=False):
@@ -79,7 +159,7 @@ def analizar(parametro, limite, revisar="", es_mezcla=False):
         if sug == antes:
             sug = ""
     # 3. varios valores sin decir a qué corresponde cada uno (fichas de una fruta)
-    partes = [p.strip() for p in (sug or lim).split(";") if p.strip()]
+    partes = partir(sug or lim)
     if not es_mezcla and len(partes) >= 2 and all(VALOR_SOLO.match(p) for p in partes):
         nombres = _nombres_del_parametro(parametro)
         if len(nombres) == len(partes):
@@ -100,8 +180,11 @@ def analizar(parametro, limite, revisar="", es_mezcla=False):
     return sug, motivos
 
 
-def revisar_base(store):
-    """Lista de hallazgos: {codigo, producto, parametro, limite, sugerencia, motivo, detalle}."""
+def revisar_base(store, todos=False):
+    """Lista de hallazgos: {codigo, producto, parametro, limite, sugerencia, motivo, detalle}.
+
+    todos=True devuelve todos los límites de la base (los que están bien, con motivo vacío).
+    """
     ok = _leer_ok()
     out = []
     for codigo, f in sorted(store.fichas.items()):
@@ -110,32 +193,40 @@ def revisar_base(store):
         for d in S.defectos_para_coa(f):
             par = d["parametro"]
             lim = editados.get(par, d["limite"])
-            if _clave(codigo, par, lim) in ok:
+            aprobado = _clave(codigo, par, lim) in ok
+            if aprobado and not todos:
                 continue
             mezcla = S.promedio_limite(lim)[1]
             sug, motivos = analizar(par, lim, (extra.get(par) or {}).get("revisar", ""), mezcla)
-            if motivos:
+            if aprobado:
+                sug, motivos = lim, []
+            if motivos or todos:
                 out.append({"codigo": codigo, "producto": f.get("producto", ""), "parametro": par, "limite": lim,
                             "sugerencia": sug, "motivo": "; ".join(motivos),
-                            "detalle": (extra.get(par) or {}).get("detalle_ficha", "")})
+                            "detalle": (extra.get(par) or {}).get("detalle_ficha", ""),
+                            "revisar": (extra.get(par) or {}).get("revisar", "")})
     return out
 
 
 def aplicar(store, cambios):
-    """cambios: [(codigo, parametro, nuevo_limite)]. Escribe en la base (json + Excel). Devuelve aviso o ''."""
-    for codigo, par, nuevo in cambios:
+    """cambios: [(codigo, parametro, nuevo_limite[, marca_revisar])]. Escribe en la base (json + Excel).
+
+    Devuelve aviso o ''. La marca solo se usa al deshacer, para dejar la fila como estaba.
+    """
+    for codigo, par, nuevo, *marca in cambios:
+        marca = marca[0] if marca else ""
         f = store.fichas.get(codigo)
         if not f:
             continue
         filas = [d for d in f.get("defectos", []) if d.get("parametro") == par]
         if len(filas) == 1:
             filas[0]["limite"] = nuevo
-            filas[0]["revisar"] = ""
+            filas[0]["revisar"] = marca
             (f.get("limites_editados") or {}).pop(par, None)
         else:                                   # parámetro armado con varias filas (mezclas recién importadas)
             f.setdefault("limites_editados", {})[par] = nuevo
             for d in filas:
-                d["revisar"] = ""
+                d["revisar"] = marca
     return store.guardar_db() or ""
 
 
@@ -185,5 +276,5 @@ def etiquetas_desde_pdf(store, codigo, parametro, limite):
         leida = coa_fichas.leer_ficha(Path(ruta), Path(raiz))
     except Exception:
         return ""
-    valores = [p.strip() for p in limite.split(";") if p.strip()]
+    valores = partir(limite)
     return etiquetas_de_ficha((leida or {}).get("defectos", []), parametro, valores)

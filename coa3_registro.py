@@ -133,6 +133,22 @@ def registrar(filas):
     return ""
 
 
+def leer_registro():
+    """Todos los COAs emitidos como [{columna: texto}], en orden de emisión (incluye los que están en espera)."""
+    from openpyxl import load_workbook
+    filas = []
+    if os.path.exists(F_REGISTRO):
+        wb = load_workbook(F_REGISTRO, read_only=True)
+        it = wb.active.iter_rows(values_only=True)
+        cab = [str(c or "").strip() for c in next(it, [])]
+        for v in it:
+            if any(x not in (None, "") for x in v):
+                filas.append(dict(zip(cab, v)))
+        wb.close()
+    filas += [dict(zip(COLUMNAS, v)) for v in _leer_pendientes()]
+    return [{c: "" if f.get(c) is None else str(f[c]) for c in COLUMNAS} for f in filas]
+
+
 def _leer_pendientes():
     try:
         with open(F_PENDIENTE, encoding="utf-8-sig") as f:

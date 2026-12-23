@@ -152,3 +152,44 @@ def test_s_suelta_de_kgs_en_cualquier_posicion():
 
     assert _texto_por_posicion(Pagina()).splitlines() == [
         "62931 560 1.780,80 2.116,80 20/10/2026", "62921 280 890,40 1.058,40 19/10/2026"]
+
+
+def test_ordenar_tablas():
+    import coa3_tablas as T
+    o = lambda v, d=False: [x for x, _ in T.ordenar([(x, x) for x in v], d)]
+    assert o(["Mango", "ápio", "Banana", ""]) == ["ápio", "Banana", "Mango", ""]
+    assert o(["Mango", "—", "Banana"], True) == ["Mango", "Banana", "—"]
+    assert o(["21-12-2026 08:43", "02-01-2027 10:00", "17-12-2026 15:40"]) == [
+        "17-12-2026 15:40", "21-12-2026 08:43", "02-01-2027 10:00"]
+    assert o(["March 2025", "December 2024", "May 2026"]) == ["December 2024", "March 2025", "May 2026"]
+    assert o(["22,848", "280", "4.560"]) == ["280", "4.560", "22,848"]
+    assert o(["E-10191", "E-9999"]) == ["E-9999", "E-10191"]
+    assert T.calza("berry walmart", "Triple BERRY", "SPECS WALMART") and not T.calza("mango", "berry")
+
+
+def test_buscar_pl(tmp_path):
+    import coa3_tablas as T
+    for n in ("PL E-10191.pdf", "PL E-10191 rial.pdf", "PL E-10192.pdf", "PL E-101910.pdf", "nota 10191.txt"):
+        (tmp_path / n).write_bytes(b"")
+    nombres = lambda q: sorted(os.path.basename(r) for r, _ in T.buscar_pl(str(tmp_path), q))
+    assert nombres("10191") == nombres("E-010191") == ["PL E-10191 rial.pdf", "PL E-10191.pdf"]
+    assert nombres("rial") == ["PL E-10191 rial.pdf"]
+    assert nombres("99999") == nombres("") == []
+
+
+def test_calculadora_de_valores():
+    import coa3_revisor as V
+    assert V.partir("5%; 1%") == ["5%", "1%"] and V.partir("1% 0%") == ["1%", "0%"]
+    assert V.partir("1 unit per bag") == ["1 unit per bag"]
+    assert V.promediar(["5%", "1%"]) == ("3%", "")
+    assert V.promediar(["5%", "0%"]) == ("2.5%", "")
+    assert V.promediar(["1%", "1%", "2%", "0,5%"], redondear=False) == ("1.12%", "")
+    assert V.promediar(["1%", "0"]) == ("0.5%", "")
+    assert V.promediar(["Max. 5%", "Max.2%"]) == ("Max. 3.5%", "")
+    assert V.promediar(["5%", "4 un"])[0] == "" and "distintas" in V.promediar(["5%", "4 un"])[1]
+    assert V.promediar(["1/16″ sq"])[0] == ""
+    assert V.valores_de("3% (light/dark); 0% (green)")[1] == {"texto": "0%", "valor": 0.0, "unidad": "%",
+                                                              "etiqueta": "green"}
+    assert V.con_etiquetas([("5%", "immature"), ("1%", "")]) == "5% (immature); 1%"
+    assert "sin etiqueta" in V.analizar("Color variation", "5% 0%")[1][0]
+    assert V.analizar("Damage (mechanical / sun)", "2%; 1%")[0] == "2% (mechanical); 1% (sun)"
