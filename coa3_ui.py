@@ -286,7 +286,7 @@ class TabCOANuevo(ttk.Frame):
         cols = ("producto", "lotes", "cajas", "ficha", "formato", "calidad", "micro")
         cuerpo = ttk.Frame(prod)
         cuerpo.pack(fill=tk.BOTH, expand=True)
-        self.tree = ttk.Treeview(cuerpo, columns=cols, show="headings", height=8, selectmode="browse")
+        self.tree = ttk.Treeview(cuerpo, columns=cols, show="headings", height=5, selectmode="browse")
         for c, t, w in (("producto", "Producto", 250), ("lotes", "Lotes", 45), ("cajas", "Cajas", 60),
                         ("ficha", "Ficha técnica", 170), ("formato", "Formato micro", 110),
                         ("calidad", "Calidad", 55), ("micro", "Micro", 50)):

@@ -14,7 +14,8 @@ from PIL import Image, ImageDraw, ImageTk
 
 LETRA = "Segoe UI"
 TEMAS = {
-    "Frutiger Aero":     {"bg": "#D4E6F1", "bg2": "#EAF2F8", "accent": "#3498DB", "fg": "#154360", "entry_bg": "#FFFFFF", "entry_fg": "#154360", "success": "#1E7C42", "done_bg": "#C8DFF0", "btn_txt": "white", "status": "#255F96", "work": "#1A4F7A"},
+    # Cielo, vidrio y pasto: el único con brillo ("aero") y franja de paisaje arriba
+    "Frutiger Aero":     {"bg": "#CDEFFB", "bg2": "#F2FCFF", "accent": "#0A9FE0", "fg": "#0B4560", "entry_bg": "#FFFFFF", "entry_fg": "#0B3F5C", "success": "#2F8F12", "done_bg": "#D8F5C4", "btn_txt": "white", "status": "#2A7A16", "work": "#2A7A16", "aero": True},
     "Naranja Atardecer": {"bg": "#FDF2E9", "bg2": "#FEF9E7", "accent": "#E67E22", "fg": "#6E2C00", "entry_bg": "#FFFFFF", "entry_fg": "#6E2C00", "success": "#D35400", "done_bg": "#FDEBD0", "btn_txt": "white", "status": "#BA4A00", "work": "#873600"},
     "Modo Oscuro Pro":   {"bg": "#121212", "bg2": "#1E1E1E", "accent": "#BB86FC", "fg": "#E0E0E0", "entry_bg": "#2C2C2C", "entry_fg": "#FFFFFF", "success": "#03DAC6", "done_bg": "#272727", "btn_txt": "black", "status": "#000000", "work": "#121212"},
     "Cyberpunk":         {"bg": "#0B0C10", "bg2": "#1F2833", "accent": "#66FCF1", "fg": "#C5C6C7", "entry_bg": "#121212", "entry_fg": "#66FCF1", "success": "#45A29E", "done_bg": "#1A1A1D", "btn_txt": "black", "status": "#0B0C10", "work": "#000000"},
@@ -75,8 +76,8 @@ def paleta(nombre):
         ac, ac_txt = t["accent"], "#101014"
     else:
         ac, ac_txt = _legible(t["accent"], ["#FFFFFF"], "#000000"), "#FFFFFF"
-    return {
-        "oscuro": osc, "bg": bg, "fg": _legible(t["fg"], fondos, extremo, 7), "campo": campo, "alt": alt,
+    c = {
+        "aero": bool(t.get("aero")), "oscuro": osc, "bg": bg, "fg": _legible(t["fg"], fondos, extremo, 7), "campo": campo, "alt": alt,
         "campo_fg": _legible(t["entry_fg"], [campo, alt], extremo, 7),
         "boton": mezcla(t["bg2"], "#FFFFFF", .05 if osc else .6), "borde": mezcla(bg, t["fg"], .30 if osc else .24),
         "linea": mezcla(bg, t["fg"], .16), "accent": ac, "accent_txt": ac_txt,
@@ -87,6 +88,12 @@ def paleta(nombre):
         "mal": _legible("#F87171" if osc else "#B91C1C", fondos, extremo),
         "status": t["status"], "work": t["status"],
     }
+    c.update(marca=c["accent"], marca_txt=c["accent_txt"], titulo=c["info"])
+    if c["aero"]:
+        verde = "#2F8F12"
+        c.update(marca=verde, marca_txt="#FFFFFF", titulo=_legible(verde, fondos, extremo), alt=mezcla(campo, "#7ED321", .10),
+                 sel="#A9E3FA", borde="#7CC4E0", linea="#A5D8EB", suave="#BDEBFB")
+    return c
 
 
 def color(nombre):
@@ -159,6 +166,61 @@ def _caja(lado, radio, relleno, borde, grosor=1.0, abajo=None, ancho=None, alto=
     return im
 
 
+def _vidrio(claro, medio, base, reflejo, borde, radio=9, alto=44):
+    """Botón de vidrio: brillo arriba, corte al medio y reflejo abajo. El centro es liso para que calce a cualquier alto."""
+    k, w, h, m = 4, px(220), px(alto), px(13)
+    tira = Image.new("RGB", (1, h), base)
+    for y in range(m):
+        tira.putpixel((0, y), _rgb(mezcla(claro, medio, y / (m - 1))))
+        tira.putpixel((0, h - 1 - y), _rgb(mezcla(reflejo, base, y / (m - 1))))
+    lamina = tira.resize((w, h))
+    g, r = max(1, px(1)), px(radio)
+
+    def forma(x0, rad):
+        f = Image.new("L", (w * k, h * k), 0)
+        ImageDraw.Draw(f).rounded_rectangle((x0 * k, x0 * k, (w - x0) * k - 1, (h - x0) * k - 1), rad * k, fill=255)
+        return f.resize((w, h), Image.LANCZOS)
+    im = Image.new("RGB", (w, h), C["bg"])
+    im.paste(Image.new("RGB", (w, h), borde), (0, 0), forma(0, r))
+    im.paste(Image.new("RGB", (w, h), mezcla(claro, "#FFFFFF", .6)), (0, 0), forma(g, max(1, r - g)))   # filo de luz
+    im.paste(lamina, (0, 0), forma(2 * g, max(1, r - 2 * g)))
+    return im
+
+
+def paisaje(ancho, alto):
+    """Franja de cielo con luz, cerros verdes y burbujas para el encabezado del tema Frutiger Aero."""
+    import math
+    k = 2
+    w, h = max(ancho, 50) * k, alto * k
+    im = Image.new("RGB", (1, h))
+    for y in range(h):
+        im.putpixel((0, y), _rgb(mezcla("#0C8FD6", "#C9F3FF", (y / h) ** .8)))
+    im = im.resize((w, h)).convert("RGBA")
+
+    def capa(dibujar, alfa):
+        c = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        dibujar(ImageDraw.Draw(c))
+        c.putalpha(c.getchannel("A").point(lambda a: int(a * alfa)))
+        im.alpha_composite(c)
+    for i in range(3):                                        # ondas de luz
+        capa(lambda d, i=i: d.ellipse((w * (.10 + .22 * i), -h * (2.2 - .3 * i), w * (.95 + .25 * i), h * (.62 - .12 * i)),
+                                      fill="#FFFFFF"), .13)
+
+    def cerro(fase, base, amp, col, luz):
+        pts = [(x, h * (base - amp * math.sin(x / w * math.pi * 2.1 + fase))) for x in range(0, w + 8, 8)]
+        capa(lambda d: d.polygon(pts + [(w, h), (0, h)], fill=col), 1)
+        capa(lambda d: d.line(pts, fill=luz, width=2 * k), .75)
+    cerro(.6, .80, .13, "#6FCB2B", "#D8FF8A")
+    cerro(3.4, .92, .11, "#3FA51A", "#A6EE55")
+    for x, y, r in ((.42, .42, .17), (.47, .22, .08), (.585, .50, .11), (.70, .30, .20), (.755, .58, .09), (.86, .26, .12),
+                    (.93, .48, .19), (.975, .20, .07)):
+        cx, cy, r = w * x, h * y, h * r
+        capa(lambda d: d.ellipse((cx - r, cy - r, cx + r, cy + r), fill="#FFFFFF"), .22)
+        capa(lambda d: d.ellipse((cx - r, cy - r, cx + r, cy + r), outline="#FFFFFF", width=k), .75)
+        capa(lambda d: d.ellipse((cx - r * .62, cy - r * .72, cx + r * .10, cy - r * .18), fill="#FFFFFF"), .75)
+    return im.convert("RGB").resize((w // k, h // k), Image.LANCZOS)
+
+
 def _G(*a, **k):
     return _caja(*a, ancho=220, alto=44, **k)
 
@@ -200,6 +262,14 @@ def _pastilla(ancho, alto, col, horizontal):
     return im.resize((w, h), Image.LANCZOS)
 
 
+def _botones_planos(st, c, juego):
+    st.layout("TButton", juego("B.fondo", c["boton"], c["borde"], mezcla(c["boton"], c["accent"], .14), c["accent"],
+                               mezcla(c["boton"], c["accent"], .28)))
+    st.layout("Accent.TButton", juego("A.fondo", c["accent"], None, c["accent2"], None, mezcla(c["accent"], c["bg"], .25)))
+    ok = mezcla(c["boton"], c["ok"], .18)
+    st.layout("Success.TButton", juego("S.fondo", ok, c["ok"], mezcla(ok, c["ok"], .15), c["ok"], mezcla(ok, c["ok"], .3)))
+
+
 def _crear(root, st, clave, c):
     """Crea el tema ttk de una paleta (una sola vez)."""
     img = root.__dict__.setdefault("_coa_imgs", [])
@@ -225,11 +295,25 @@ def _crear(root, st, clave, c):
         return [(nombre, {"sticky": "nsew", "children": [("Button.padding", {"sticky": "nsew", "children": [
             ("Button.label", {"sticky": "nsew"})]})]})]
 
-    st.layout("TButton", juego("B.fondo", c["boton"], c["borde"], mezcla(c["boton"], c["accent"], .14), c["accent"],
-                               mezcla(c["boton"], c["accent"], .28)))
-    st.layout("Accent.TButton", juego("A.fondo", c["accent"], None, c["accent2"], None, mezcla(c["accent"], c["bg"], .25)))
+    def juego_vidrio(nombre, tonos, borde, foco):
+        """tonos: (claro, medio, base, reflejo) del botón; se aclara al pasar el mouse y se oscurece al apretar."""
+        def v(hacia, t, bor):
+            return _vidrio(*(mezcla(x, hacia, t) for x in tonos), bor)
+        m = px(13)
+        st.element_create(nombre, "image", I(v("#FFFFFF", 0, borde)), ("disabled", I(v("#E4EEF2", .8, c["linea"]))),
+                          ("pressed", I(v("#0B4560", .16, foco))), ("active", I(v("#FFFFFF", .35, foco))),
+                          ("focus", I(v("#FFFFFF", 0, foco))), border=(px(10), m, px(10), m), padding=0, sticky="nsew",
+                          width=px(22), height=2 * m)
+        return [(nombre, {"sticky": "nsew", "children": [("Button.padding", {"sticky": "nsew", "children": [
+            ("Button.label", {"sticky": "nsew"})]})]})]
+
+    if c["aero"]:
+        st.layout("TButton", juego_vidrio("B.fondo", ("#FFFFFF", "#DDF5FE", "#BCE8FA", "#E6FAFF"), "#6DBBDB", c["accent"]))
+        st.layout("Accent.TButton", juego_vidrio("A.fondo", ("#F0FFC4", "#BDEE62", "#8FDC2C", "#D2F98A"), "#4E9E14", "#2F7D0E"))
+        st.layout("Success.TButton", juego_vidrio("S.fondo", ("#FFFFFF", "#E2F9CF", "#C4EFA0", "#EEFFDD"), "#6DB83A", c["marca"]))
+    else:
+        _botones_planos(st, c, juego)
     ok = mezcla(c["boton"], c["ok"], .18)
-    st.layout("Success.TButton", juego("S.fondo", ok, c["ok"], mezcla(ok, c["ok"], .15), c["ok"], mezcla(ok, c["ok"], .3)))
     st.layout("Small.TButton", st.layout("TButton"))
     st.layout("Menu.TMenubutton", [("B.fondo", {"sticky": "nsew", "children": [("Menubutton.padding", {
         "sticky": "nsew", "children": [("Menubutton.label", {"sticky": "nsew"})]})]})])
@@ -249,7 +333,7 @@ def _crear(root, st, clave, c):
         n = f"{tipo}.marca"
         st.element_create(n, "image", I(_marca(tipo, c["campo"], c["borde"], None)),
                           ("disabled", I(_marca(tipo, vacio, c["linea"], None))),
-                          ("selected", I(_marca(tipo, c["accent"], c["accent"], c["accent_txt"]))),
+                          ("selected", I(_marca(tipo, c["marca"], c["marca"], c["marca_txt"]))),
                           ("active", I(_marca(tipo, c["campo"], c["accent"], None))), sticky="w")
         base = wid[1:]
         st.layout(wid, [(f"{base}.padding", {"sticky": "nsew", "children": [
@@ -258,7 +342,7 @@ def _crear(root, st, clave, c):
     elemento("L.borde", _caja(24, 8, c["bg"], c["linea"], ancho=900, alto=400), borde=px(9))
     st.layout("TLabelframe", [("L.borde", {"sticky": "nsew"})])
 
-    elemento("P.fondo", _caja(28, 6, c["bg"], None), ("selected", _caja(28, 6, c["suave"], None, abajo=c["accent"])),
+    elemento("P.fondo", _caja(28, 6, c["bg"], None), ("selected", _caja(28, 6, c["suave"], None, abajo=c["marca"])),
              ("active", _caja(28, 6, mezcla(c["bg"], c["accent"], .08), None)), borde=(px(9), px(6), px(9), px(6)))
     st.layout("TNotebook.Tab", [("P.fondo", {"sticky": "nsew", "children": [("Notebook.padding", {
         "sticky": "nsew", "children": [("Notebook.label", {"sticky": ""})]})]})])
@@ -282,7 +366,7 @@ def _crear(root, st, clave, c):
     for n, pad in (("TButton", (10, 5)), ("Accent.TButton", (16, 7)), ("Success.TButton", (10, 5)), ("Small.TButton", (7, 3)),
                    ("Menu.TMenubutton", (10, 5))):
         st.configure(n, padding=tuple(map(px, pad)), anchor="center", foreground=c["fg"], width=0)
-    st.configure("Accent.TButton", foreground=c["accent_txt"], font=(LETRA, 10, "bold"))
+    st.configure("Accent.TButton", foreground="#123F04" if c["aero"] else c["accent_txt"], font=(LETRA, 10, "bold"))
     st.configure("Success.TButton", foreground=_legible(c["ok"], [ok], "#FFFFFF" if c["oscuro"] else "#000000"))
     st.configure("Small.TButton", font=(LETRA, 8))
     st.configure("TEntry", padding=(px(7), px(4)), foreground=c["campo_fg"], insertcolor=c["campo_fg"])
@@ -293,7 +377,7 @@ def _crear(root, st, clave, c):
         st.configure(n, padding=(px(2), px(3)), background=c["bg"])
         st.map(n, background=[])
     st.configure("TLabelframe", background=c["bg"], padding=px(6), labelmargins=(px(10), 0, 0, px(3)))
-    st.configure("TLabelframe.Label", background=c["bg"], foreground=c["info"], font=(LETRA, 9, "bold"))
+    st.configure("TLabelframe.Label", background=c["bg"], foreground=c["titulo"], font=(LETRA, 9, "bold"))
     st.configure("TNotebook", background=c["bg"], tabmargins=(px(2), px(4), px(2), px(4)), bordercolor=c["bg"],
                  lightcolor=c["bg"], darkcolor=c["bg"])
     st.configure("TNotebook.Tab", padding=(px(14), px(6)), foreground=c["nota"], background=c["bg"], font=f)
@@ -307,8 +391,10 @@ def _crear(root, st, clave, c):
     st.configure("Treeview.Heading", background=c["bg"], foreground=c["nota"], font=(LETRA, 9, "bold"), relief="flat",
                  padding=(px(4), px(6)), borderwidth=0)
     st.map("Treeview.Heading", background=[("active", c["suave"])], foreground=[("active", c["fg"])], relief=[])
-    st.configure("TProgressbar", background=c["accent"], troughcolor=c["linea"], bordercolor=c["linea"],
-                 lightcolor=c["accent"], darkcolor=c["accent"], thickness=px(6))
+    if c["aero"]:
+        st.configure("Treeview.Heading", background="#D3F1FC", foreground="#0B4560")
+    st.configure("TProgressbar", background=c["marca"], troughcolor=c["linea"], bordercolor=c["linea"],
+                 lightcolor=c["marca"], darkcolor=c["marca"], thickness=px(6))
     st.configure("TSeparator", background=c["linea"])
     for n, k in (("Nota", "nota"), ("Info", "info"), ("Aviso", "aviso"), ("Ok", "ok"), ("Mal", "mal")):
         st.configure(f"{n}.TLabel", foreground=c[k])
@@ -380,3 +466,36 @@ def rayas(tv):
     for i, iid in enumerate(tv.get_children()):
         t = [x for x in tv.item(iid, "tags") if x != "raya"]
         tv.item(iid, tags=t + ["raya"] if i % 2 else t)
+
+
+class Franja(tk.Canvas):
+    """Encabezado con el paisaje; solo se ve en el tema Frutiger Aero."""
+
+    def __init__(self, root, titulo, antes_de):
+        super().__init__(root, height=px(56), highlightthickness=0, bd=0)
+        self.titulo, self.antes_de, self._job, self._img = titulo, antes_de, None, None
+        self.bind("<Configure>", self._pronto)
+        al_cambiar(self.actualizar)
+        self.actualizar()
+
+    def actualizar(self):
+        if C.get("aero"):
+            if not self.winfo_manager():
+                self.pack(fill=tk.X, side=tk.TOP, before=self.antes_de)
+        else:
+            self.pack_forget()
+
+    def _pronto(self, e):
+        if self._job:
+            self.after_cancel(self._job)
+        self._job = self.after(60, self._pintar)
+
+    def _pintar(self):
+        self._job = None
+        w, h = self.winfo_width(), px(56)
+        self._img = ImageTk.PhotoImage(paisaje(w, h), master=self)
+        self.delete("all")
+        self.create_image(0, 0, image=self._img, anchor="nw")
+        f = (LETRA, 17, "bold")
+        self.create_text(px(23), h // 2 + 1, text=self.titulo, font=f, fill="#075A8C", anchor="w")
+        self.create_text(px(22), h // 2 - 1, text=self.titulo, font=f, fill="#FFFFFF", anchor="w")

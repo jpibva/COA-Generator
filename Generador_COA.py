@@ -184,6 +184,7 @@ class COAGeneratorApp:
 
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=(8,0))
+        self.franja = Z.Franja(root, "Generador COA", self.notebook)
         self.tab_gen    = ttk.Frame(self.notebook)
         self.tab_config = ttk.Frame(self.notebook)
         
@@ -230,8 +231,8 @@ class COAGeneratorApp:
         # No se hace pack aquí — se muestra solo al generar
 
         # Status bar moderna — dos secciones
-        status_bar = tk.Frame(root, bg="#255F96", height=28)
-        status_bar.pack(fill=tk.X, side=tk.BOTTOM)
+        status_bar = tk.Frame(root, bg="#255F96", height=Z.px(28))
+        status_bar.pack(fill=tk.X, side=tk.BOTTOM, before=self.notebook)
         status_bar.pack_propagate(False)
 
         self.status_label = tk.Label(status_bar, text="  Listo para empezar.",
