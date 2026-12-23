@@ -91,6 +91,9 @@ def reordenar(tv):
         col, desc = tv._orden
         for i, (_, iid) in enumerate(ordenar([(tv.set(i, col), i) for i in tv.get_children()], desc)):
             tv.move(iid, "", i)
+    if tv.winfo_exists():
+        import coa_tema
+        coa_tema.rayas(tv)
 
 
 def en_fila(tv, evento):

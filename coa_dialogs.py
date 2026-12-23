@@ -3,6 +3,7 @@
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+import coa_tema as Z
 from coa_config import config
 from coa_detect import _detect_micro_format, _normalizar_producto
 from coa_storage import load_micro_history, save_config
@@ -112,16 +113,17 @@ class MicrobiologyInputDialog(tk.Toplevel):
         super().__init__(parent)
         self.producto_inicial, self.texto_ok = producto_inicial, texto_ok
         self.title("Resultados Microbiológicos")
-        self.geometry("980x680")  # Cambiado a 980px para dar margen a n1...n5
+        self.geometry(f"{Z.px(980)}x{Z.px(680)}")  # Cambiado a 980px para dar margen a n1...n5
         self.resizable(True, True)
         self.transient(parent)
         self.grab_set()
         
         # Centra la ventana flotante en la pantalla respecto al programa principal
         self.update_idletasks()
-        x = parent.winfo_x() + (parent.winfo_width() - 980) // 2
-        y = parent.winfo_y() + (parent.winfo_height() - 680) // 2
-        self.geometry(f"980x680+{max(0, x)}+{max(0, y)}")
+        w, h = Z.px(980), Z.px(680)
+        x = parent.winfo_x() + (parent.winfo_width() - w) // 2
+        y = parent.winfo_y() + (parent.winfo_height() - h) // 2
+        self.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
 
         self.cliente            = cliente
         self.productos_lotes    = productos_lotes
@@ -146,9 +148,9 @@ class MicrobiologyInputDialog(tk.Toplevel):
         # Botones fijos abajo
         btn = ttk.Frame(self)
         btn.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=8)
-        ttk.Button(btn, text=self.texto_ok, command=self._on_confirm).pack(side=tk.RIGHT, padx=5)
+        ttk.Button(btn, style="Accent.TButton", text=self.texto_ok, command=self._on_confirm).pack(side=tk.RIGHT, padx=5)
         ttk.Button(btn, text="✘  Cancelar",            command=self._on_cancel).pack(side=tk.RIGHT)
-        self.lbl_aviso = ttk.Label(btn, foreground="#2A4A6B", font=("Segoe UI", 9, "bold"),
+        self.lbl_aviso = ttk.Label(btn, style="Info.TLabel", font=("Segoe UI", 9, "bold"),
                                    text=f"Copiado: {self._copiado[1]}" if self._copiado else "")
         self.lbl_aviso.pack(side=tk.LEFT)
 
@@ -158,7 +160,7 @@ class MicrobiologyInputDialog(tk.Toplevel):
         ttk.Label(top,
             text="Ctrl+Shift+C copia toda la micro del lote  ·  Ctrl+Shift+V la pega en el lote que estás viendo  ·  "
                  "Ctrl+Shift+Z deshace\nCtrl+AvPág / RePág cambia de lote  ·  ✔ = lote con todos sus resultados",
-            foreground="#2A4A6B", font=("Segoe UI", 8, "italic")
+            style="Info.TLabel", font=("Segoe UI", 8, "italic")
         ).pack(anchor=tk.W, pady=(0, 6))
 
         nb = self._nb = ttk.Notebook(top)
@@ -302,7 +304,7 @@ class MicrobiologyInputDialog(tk.Toplevel):
         self._avisar(f"Pegado deshecho en lote {lote}.")
 
     def _avisar(self, texto, bien=True):
-        self.lbl_aviso.configure(text=texto, foreground="#15803D" if bien else "#B45309")
+        self.lbl_aviso.configure(text=texto, style="Ok.TLabel" if bien else "Aviso.TLabel")
 
 # -------------------------------------------------------------
     def _buscar_en_historial(self, producto, lote):
@@ -311,7 +313,7 @@ class MicrobiologyInputDialog(tk.Toplevel):
 
         top = tk.Toplevel(self)
         top.title(f"Base de Datos - Asignar a Lote {lote}")
-        top.geometry("850x420") 
+        top.geometry(f"{Z.px(850)}x{Z.px(420)}") 
         top.transient(self)
         top.grab_set()
 
@@ -319,20 +321,20 @@ class MicrobiologyInputDialog(tk.Toplevel):
 
         search_frame = ttk.Frame(top)
         search_frame.pack(fill=tk.X, padx=10, pady=(0, 10))
-        ttk.Label(search_frame, text="🔍 Buscar:", foreground="#154360", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Label(search_frame, text="🔍 Buscar:", style="Info.TLabel", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 5))
         
         search_var = tk.StringVar()
         search_entry = ttk.Entry(search_frame, textvariable=search_var, width=40)
         search_entry.pack(side=tk.LEFT)
         
         ttk.Button(search_frame, text="✖ Limpiar todo", command=lambda: search_var.set(""), style="Small.TButton").pack(side=tk.LEFT, padx=5)
-        ttk.Label(search_frame, text="(Usa múltiples palabras, ej: 'strawberries 53221')", font=("Segoe UI", 8, "italic"), foreground="#85C1E9").pack(side=tk.LEFT, padx=5)
+        ttk.Label(search_frame, text="(Usa múltiples palabras, ej: 'strawberries 53221')", font=("Segoe UI", 8, "italic"), style="Nota.TLabel").pack(side=tk.LEFT, padx=5)
 
         tree_frame = ttk.Frame(top)
         tree_frame.pack(fill=tk.BOTH, expand=True, padx=10)
 
         cols = ("Lote", "Producto", "Cliente", "Fecha")
-        tree = ttk.Treeview(tree_frame, columns=cols, show="headings", height=10)
+        tree = ttk.Treeview(tree_frame, columns=cols, show="headings", height=5)
 
         # --- NUEVO: FUNCIÓN PARA ORDENAR AL HACER CLIC ---
         def _sort_treeview(col, descending):
@@ -435,7 +437,7 @@ class MicrobiologyInputDialog(tk.Toplevel):
             ttk.Label(top_bar,
                 text="✔ Ya ingresado en este COA" if any(str(v).strip() for v in propio.values()) else
                      f"↺ Precargado de un COA anterior de este lote ({hist.get('Fecha', '?')}): revísalo",
-                foreground="green", font=('Helvetica', 9)
+                style="Ok.TLabel", font=("Segoe UI", 9)
             ).pack(side=tk.LEFT)
 
         ttk.Button(top_bar, text="📋 Copiar resultados",
@@ -489,7 +491,7 @@ class MicrobiologyInputDialog(tk.Toplevel):
             n_series = param.get("n_series", False)
 
             if tipo == "n_series" and n_series:
-                ttk.Label(sf, text=nombre, font=('Helvetica', 9, 'bold'),
+                ttk.Label(sf, text=nombre, font=("Segoe UI", 9, 'bold'),
                           anchor=tk.W).grid(row=row_idx, column=0, columnspan=10,
                                             padx=5, pady=(8, 2), sticky=tk.W)
                 row_idx += 1
@@ -568,7 +570,7 @@ class MicroFormatEditor(tk.Toplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.title("Editor de Formatos Microbiológicos")
-        self.geometry("960x600")
+        self.geometry(f"{Z.px(960)}x{Z.px(600)}")
         self.resizable(True, True)
         self.transient(parent)
         self.grab_set()
@@ -580,7 +582,7 @@ class MicroFormatEditor(tk.Toplevel):
 
         left = ttk.Frame(main, width=200)
         main.add(left, weight=1)
-        ttk.Label(left, text="Formatos:", font=('Helvetica', 10, 'bold')).pack(anchor=tk.W)
+        ttk.Label(left, text="Formatos:", font=("Segoe UI", 10, 'bold')).pack(anchor=tk.W)
         lb_frame = ttk.Frame(left)
         lb_frame.pack(fill=tk.BOTH, expand=True)
         self.listbox = tk.Listbox(lb_frame, width=22, height=18, selectmode=tk.SINGLE)
@@ -620,7 +622,7 @@ class MicroFormatEditor(tk.Toplevel):
         for i, (h, w) in enumerate([("Nombre parámetro",16),("Clave",10),
                                       ("Defecto",10),("Ingresar?",8),
                                       ("N-series?",8),("Sinónimos (separados por coma)",28)]):
-            ttk.Label(hdr, text=h, font=('Helvetica', 8, 'bold'), width=w).grid(row=0, column=i, padx=2)
+            ttk.Label(hdr, text=h, font=("Segoe UI", 8, 'bold'), width=w).grid(row=0, column=i, padx=2)
 
         # Canvas scroll para parámetros
         cf = ttk.Frame(right)
@@ -642,7 +644,7 @@ class MicroFormatEditor(tk.Toplevel):
         sf2 = ttk.Frame(right)
         sf2.pack(fill=tk.X, padx=5, pady=8)
         ttk.Button(sf2, text="💾 Guardar formato", command=self._save).pack(side=tk.RIGHT)
-        self.slbl = ttk.Label(sf2, text="", foreground="green")
+        self.slbl = ttk.Label(sf2, text="", style="Ok.TLabel")
         self.slbl.pack(side=tk.LEFT)
 
         self._refresh_list()
@@ -768,7 +770,7 @@ class QualityFormatEditor(tk.Toplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.title("Editor de Formatos de Calidad (Defectos)")
-        self.geometry("860x580")
+        self.geometry(f"{Z.px(860)}x{Z.px(580)}")
         self.resizable(True, True)
         self.transient(parent)
         self.grab_set()
@@ -780,7 +782,7 @@ class QualityFormatEditor(tk.Toplevel):
 
         left = ttk.Frame(main, width=200)
         main.add(left, weight=1)
-        ttk.Label(left, text="Formatos:", font=("Helvetica", 10, "bold")).pack(anchor=tk.W)
+        ttk.Label(left, text="Formatos:", font=("Segoe UI", 10, "bold")).pack(anchor=tk.W)
         lb_frame = ttk.Frame(left)
         lb_frame.pack(fill=tk.BOTH, expand=True)
         self.listbox = tk.Listbox(lb_frame, width=22, height=18, selectmode=tk.SINGLE)
@@ -815,11 +817,11 @@ class QualityFormatEditor(tk.Toplevel):
 
         hdr = ttk.Frame(right)
         hdr.pack(fill=tk.X, padx=5, pady=(4,0))
-        ttk.Label(hdr, text="Nombre parámetro", font=("Helvetica", 8, "bold"),
+        ttk.Label(hdr, text="Nombre parámetro", font=("Segoe UI", 8, "bold"),
                   width=28).grid(row=0, column=0, padx=2)
-        ttk.Label(hdr, text="Limit (solo col 3)", font=("Helvetica", 8, "bold"),
+        ttk.Label(hdr, text="Limit (solo col 3)", font=("Segoe UI", 8, "bold"),
                   width=16).grid(row=0, column=1, padx=2)
-        ttk.Label(hdr, text="Defecto", font=("Helvetica", 8, "bold"),
+        ttk.Label(hdr, text="Defecto", font=("Segoe UI", 8, "bold"),
                   width=10).grid(row=0, column=2, padx=2)
 
         cf = ttk.Frame(right)
@@ -842,7 +844,7 @@ class QualityFormatEditor(tk.Toplevel):
         sf2 = ttk.Frame(right)
         sf2.pack(fill=tk.X, padx=5, pady=8)
         ttk.Button(sf2, text="💾 Guardar formato", command=self._save).pack(side=tk.RIGHT)
-        self.slbl = ttk.Label(sf2, text="", foreground="green")
+        self.slbl = ttk.Label(sf2, text="", style="Ok.TLabel")
         self.slbl.pack(side=tk.LEFT)
 
         self._refresh_list()

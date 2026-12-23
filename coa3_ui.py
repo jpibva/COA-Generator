@@ -16,6 +16,7 @@ import coa3_doc as D
 import coa3_registro as R
 import coa3_specs as S
 import coa3_tablas as T
+import coa_tema as Z
 from coa_config import config
 from coa_detect import _detect_micro_format, canonical_client
 from coa_dialogs import MicrobiologyInputDialog, register_arrow_nav
@@ -32,24 +33,30 @@ def _limpio(nombre):
     return re.sub(r'[\\/*?:"<>|]+', "", nombre).strip()[:90]
 
 
-def _centrar(win, parent, w, h):
+def _centrar(win, parent, w, h, escalar=True):
+    if escalar:
+        w, h = Z.px(w), Z.px(h)
+    w, h = min(w, win.winfo_screenwidth() - 20), min(h, win.winfo_screenheight() - 90)
     win.update_idletasks()
     try:
         x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
         y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
     except tk.TclError:
         x = y = 50
-    win.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+    x = min(max(0, x), max(0, win.winfo_screenwidth() - w - 10))
+    y = min(max(0, y), max(0, win.winfo_screenheight() - h - 80))
+    win.geometry(f"{w}x{h}+{x}+{y}")
 
 
 def _tabla(parent, columnas, alto=16, modo="browse", estirar=(), **pack):
     """Treeview con barra de desplazamiento. columnas: [(id, título, ancho)]."""
     marco = ttk.Frame(parent)
     marco.pack(fill=tk.BOTH, expand=True, **pack)
-    tv = ttk.Treeview(marco, columns=[c[0] for c in columnas], show="headings", height=alto, selectmode=modo)
+    tv = ttk.Treeview(marco, columns=[c[0] for c in columnas], show="headings", selectmode=modo,
+                      height=alto if alto <= 10 else 5)      # crece con la ventana, sin empujar los botones de abajo
     for c, t, w in columnas:
         tv.heading(c, text=t)
-        tv.column(c, width=w, minwidth=35, anchor=tk.W, stretch=not estirar or c in estirar)
+        tv.column(c, width=Z.px(w), minwidth=Z.px(35), anchor=tk.W, stretch=not estirar or c in estirar)
     sb = ttk.Scrollbar(marco, orient=tk.VERTICAL, command=tv.yview)
     sb.pack(side=tk.RIGHT, fill=tk.Y)
     tv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -235,13 +242,20 @@ class TabCOANuevo(ttk.Frame):
         e_npl.bind("<Return>", lambda e: self.cargar_pl_numero())
         ttk.Button(top, text="🔎", width=3, command=self.cargar_pl_numero).pack(side=tk.LEFT, padx=(2, 8))
         ttk.Button(top, text="✍ COA manual (sin PL)", command=self.nuevo_manual).pack(side=tk.LEFT, padx=4)
-        self.lbl_pl = ttk.Label(top, text="Sin PL cargado", foreground="gray")
+        self.lbl_pl = ttk.Label(top, text="Sin PL cargado", style="Nota.TLabel")
         self.lbl_pl.pack(side=tk.LEFT, padx=8)
-        ttk.Button(top, text="⚙ Ajustes", command=self.abrir_ajustes).pack(side=tk.RIGHT)
-        ttk.Button(top, text="📒 Registro", command=self.abrir_registro).pack(side=tk.RIGHT, padx=4)
-        ttk.Button(top, text="📂 Borradores", command=self.abrir_borradores).pack(side=tk.RIGHT)
-        ttk.Button(top, text="📐 Reglas", command=self.abrir_reglas).pack(side=tk.RIGHT, padx=4)
-        ttk.Button(top, text="📚 Fichas", command=self.abrir_fichas).pack(side=tk.RIGHT)
+        mb = ttk.Menubutton(top, text="☰ Más", style="Menu.TMenubutton")
+        self.menu_mas = tk.Menu(mb, tearoff=0)
+        self.menu_mas.add_command(label="📐  Reglas por cliente", command=self.abrir_reglas)
+        self.menu_mas.add_command(label="⚙  Ajustes del COA", command=self.abrir_ajustes)
+        self.menu_tema = tk.Menu(self.menu_mas, tearoff=0)
+        self.menu_mas.add_separator()
+        self.menu_mas.add_cascade(label="🎨  Tema de colores", menu=self.menu_tema)
+        mb.configure(menu=self.menu_mas)
+        mb.pack(side=tk.RIGHT)
+        ttk.Button(top, text="📚 Fichas", command=self.abrir_fichas).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(top, text="📒 Registro", command=self.abrir_registro).pack(side=tk.RIGHT)
+        ttk.Button(top, text="📂 Borradores", command=self.abrir_borradores).pack(side=tk.RIGHT, padx=4)
 
         emb = ttk.LabelFrame(self, text=" Datos del embarque (los campos vacíos no se imprimen) ")
         emb.pack(fill=tk.X, padx=12, pady=8)
@@ -277,15 +291,15 @@ class TabCOANuevo(ttk.Frame):
                         ("ficha", "Ficha técnica", 170), ("formato", "Formato micro", 110),
                         ("calidad", "Calidad", 55), ("micro", "Micro", 50)):
             self.tree.heading(c, text=t)
-            self.tree.column(c, width=w, minwidth=40, stretch=c in ("producto", "ficha"),
+            self.tree.column(c, width=Z.px(w), minwidth=Z.px(40), stretch=c in ("producto", "ficha"),
                              anchor=tk.W if c in ("producto", "ficha", "formato") else tk.CENTER)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(6, 0), pady=6)
         sb = ttk.Scrollbar(cuerpo, orient=tk.VERTICAL, command=self.tree.yview)
         sb.pack(side=tk.LEFT, fill=tk.Y, pady=6)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.bind("<Double-1>", self._doble_clic)
-        self.tree.tag_configure("listo", foreground="#15803D")
-        self.tree.tag_configure("falta", foreground="#B45309")
+        self._colores()
+        Z.al_cambiar(self._colores)
         T.hacer_ordenable(self.tree, self._refrescar)
 
         bot = ttk.Frame(self)
@@ -294,23 +308,27 @@ class TabCOANuevo(ttk.Frame):
         self.var_docx = tk.BooleanVar(value=self.store.ajustes.get("formato_word", True))
         ttk.Checkbutton(bot, text="PDF", variable=self.var_pdf).pack(side=tk.LEFT)
         ttk.Checkbutton(bot, text="Word (.docx)", variable=self.var_docx).pack(side=tk.LEFT, padx=8)
-        self.lbl_estado = ttk.Label(bot, text="", foreground="gray")
+        self.lbl_estado = ttk.Label(bot, text="", style="Nota.TLabel")
         self.lbl_estado.pack(side=tk.LEFT, padx=12)
-        ttk.Button(bot, text="✅ Generar COA(s)…", command=self.generar).pack(side=tk.RIGHT)
+        ttk.Button(bot, text="Generar COA(s)…", style="Accent.TButton", command=self.generar).pack(side=tk.RIGHT)
         if getattr(self.store, "aviso_excel", ""):
-            self.lbl_estado.configure(text=self.store.aviso_excel, foreground="#B45309")
+            self.lbl_estado.configure(text=self.store.aviso_excel, style="Aviso.TLabel")
         if not self.store.fichas:
             self.lbl_estado.configure(
-                text="No hay fichas cargadas: usa 📚 Fichas → Agregar fichas desde carpeta.", foreground="#B45309")
+                text="No hay fichas cargadas: usa 📚 Fichas → Agregar fichas desde carpeta.", style="Aviso.TLabel")
         elif not self.lbl_estado.cget("text"):
             try:
                 import coa3_revisor as V
                 n = len(V.revisar_base(self.store))
                 if n:
                     self.lbl_estado.configure(text=f"🧠 {n} límites de fichas para revisar: 📚 Fichas → Revisar límites.",
-                                              foreground="#16324F")
+                                              style="Info.TLabel")
             except Exception:
                 pass
+
+    def _colores(self):
+        self.tree.tag_configure("listo", foreground=Z.color("ok"))
+        self.tree.tag_configure("falta", foreground=Z.color("aviso"))
 
     # ------------------------------------------------------------ PL / manual
     def cargar_pl(self):
@@ -387,7 +405,7 @@ class TabCOANuevo(ttk.Frame):
         self.lotes = {p: D.agrupar_lotes(data["products"], p, venc, vida) for p in self.productos}
         cliente = info.get("cliente", "")
         self.formatos = {p: _detect_micro_format(cliente, p) for p in self.productos}
-        self.lbl_pl.configure(text=os.path.basename(path), foreground="black")
+        self.lbl_pl.configure(text=os.path.basename(path), style="TLabel")
         self._refrescar()
         if self.tree.get_children():
             self.tree.selection_set(self.tree.get_children()[0])
@@ -403,10 +421,10 @@ class TabCOANuevo(ttk.Frame):
             messagebox.showwarning(
                 "Revisar PL", f"El PL dice {_miles_es(total_pl)} cajas en total, pero leí {_miles_es(cajas)}.\n\n"
                 "Puede que falte un lote o un producto. Revisa con 🗂 Lotes… antes de generar.", parent=self)
-            self.lbl_estado.configure(text=resumen + f" ⚠ El PL dice {_miles_es(total_pl)}.", foreground="#B45309")
+            self.lbl_estado.configure(text=resumen + f" ⚠ El PL dice {_miles_es(total_pl)}.", style="Aviso.TLabel")
         else:
             self.lbl_estado.configure(text=resumen + (" ✔ Cuadra con el total del PL." if total_pl else ""),
-                                      foreground="#15803D" if total_pl else "gray")
+                                      style="Ok.TLabel" if total_pl else "Nota.TLabel")
         prev = R.leer_borrador(R.clave_borrador(self.vars_emb["embarque"].get(), self.productos))
         if prev and (R.tiene_trabajo(prev) or prev.get("opciones") or prev.get("extras")):
             detalle = "\n".join("• " + self._texto_avance(prev, p) for p in prev.get("productos", [])[:12])
@@ -423,7 +441,7 @@ class TabCOANuevo(ttk.Frame):
         if faltan:
             self.lbl_estado.configure(text=self.lbl_estado.cget("text") +
                                       f"  {len(faltan)} sin ficha: doble clic en su ficha para elegirla.",
-                                      foreground="#B45309")
+                                      style="Aviso.TLabel")
             if len(self.productos) == 1:
                 self.tree.selection_set(self.tree.get_children()[0])
                 self.after(150, self.elegir_ficha)
@@ -436,7 +454,7 @@ class TabCOANuevo(ttk.Frame):
         self.pl_path = ""
         for v in self.vars_emb.values():
             v.set("")
-        self.lbl_pl.configure(text="Modo manual: escribe los datos y agrega el producto", foreground="#16324F")
+        self.lbl_pl.configure(text="Modo manual: escribe los datos y agrega el producto", style="Info.TLabel")
         self._refrescar()
         self.agregar_producto()
 
@@ -624,9 +642,9 @@ class TabCOANuevo(ttk.Frame):
                     d["fecha"] = hoy
                 self._cargar_estado(d)
                 self.lbl_estado.configure(text="Fecha de emisión actualizada a hoy." if d["fecha"] != vieja else "",
-                                          foreground="#16324F")
+                                          style="Info.TLabel")
                 self.lbl_pl.configure(text=f"Borrador: {d.get('info', {}).get('embarque') or clave}",
-                                      foreground="#16324F")
+                                      style="Info.TLabel")
 
     def abrir_registro(self):
         if not os.path.exists(R.F_REGISTRO):
@@ -685,7 +703,7 @@ class TabCOANuevo(ttk.Frame):
         win.title("Formato micro")
         win.transient(self)
         win.grab_set()
-        ttk.Label(win, text=p, font=("Helvetica", 9, "bold")).pack(padx=12, pady=(10, 4))
+        ttk.Label(win, text=p, font=("Segoe UI", 9, "bold")).pack(padx=12, pady=(10, 4))
         v = tk.StringVar(value=self.formatos.get(p, ""))
         cb = ttk.Combobox(win, textvariable=v, values=list(config.get("micro_formats", {}).keys()),
                           state="readonly", width=40)
@@ -695,7 +713,7 @@ class TabCOANuevo(ttk.Frame):
             self.formatos[p] = v.get()                # los resultados ya digitados se conservan
             win.destroy()
             self._refrescar()
-        ttk.Button(win, text="Aceptar", command=ok).pack(pady=10)
+        ttk.Button(win, style="Accent.TButton", text="Aceptar", command=ok).pack(pady=10)
         _centrar(win, self, 380, 140)
 
     def abrir_calidad(self):
@@ -912,7 +930,7 @@ class TabCOANuevo(ttk.Frame):
         if errores:
             messagebox.showerror("Generar", "Errores:\n" + "\n".join(errores), parent=self)
         if hechos:
-            self.lbl_estado.configure(text=f"✔ {len(hechos)} archivo(s) en {destino}", foreground="green")
+            self.lbl_estado.configure(text=f"✔ {len(hechos)} archivo(s) en {destino}", style="Ok.TLabel")
             dlg = ListoDialog(self, destino, hechos, info.get("embarque", ""))
             self.wait_window(dlg)
             if dlg.siguiente:
@@ -997,7 +1015,7 @@ def simple_input(parent, titulo, texto, inicial=""):
     e.bind("<Return>", ok)
     bb = ttk.Frame(win)
     bb.pack(fill=tk.X, padx=12, pady=10)
-    ttk.Button(bb, text="Aceptar", command=ok).pack(side=tk.RIGHT)
+    ttk.Button(bb, style="Accent.TButton", text="Aceptar", command=ok).pack(side=tk.RIGHT)
     ttk.Button(bb, text="Cancelar", command=win.destroy).pack(side=tk.RIGHT, padx=6)
     _centrar(win, parent, 470, 140)
     e.focus_set()
@@ -1117,10 +1135,10 @@ class LotesDialog(tk.Toplevel):
         self.grab_set()
         self.vida = vida_util
         self.resultado = None
-        ttk.Label(self, text=producto, font=("Helvetica", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(10, 0))
+        ttk.Label(self, text=producto, font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(10, 0))
         ttk.Label(self, text="Fechas en formato dd-mm-aaaa. Si el vencimiento queda vacío se calcula como producción + vida útil. "
                              "Puedes copiar filas desde Excel (Lote, Producción, Vencimiento, Cajas, Kg) "
-                             "y usar 'Pegar desde Excel'.", foreground="gray", wraplength=640).pack(anchor=tk.W, padx=12)
+                             "y usar 'Pegar desde Excel'.", style="Nota.TLabel", wraplength=Z.px(640)).pack(anchor=tk.W, padx=12)
         pf = ttk.Frame(self)
         pf.pack(fill=tk.X, padx=12, pady=6)
         ttk.Label(pf, text="Peso neto por caja (kg):").pack(side=tk.LEFT)
@@ -1137,7 +1155,7 @@ class LotesDialog(tk.Toplevel):
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.LEFT, fill=tk.Y)
         for i, (_, t, w) in enumerate(self.COLS):
-            ttk.Label(self.sf, text=t, font=("Helvetica", 8, "bold")).grid(row=0, column=i, padx=3, sticky=tk.W)
+            ttk.Label(self.sf, text=t, font=("Segoe UI", 8, "bold")).grid(row=0, column=i, padx=3, sticky=tk.W)
         self.filas, self.entradas = [], []
         for l in lotes:
             self._fila(l["lote"], D._fmt_fecha(l["produccion"]), D._fmt_fecha(l["vencimiento"]),
@@ -1148,11 +1166,11 @@ class LotesDialog(tk.Toplevel):
         bb.pack(fill=tk.X, padx=12, pady=8)
         ttk.Button(bb, text="+ Lote", command=self._fila).pack(side=tk.LEFT)
         ttk.Button(bb, text="📋 Pegar desde Excel", command=self._pegar).pack(side=tk.LEFT, padx=6)
-        ttk.Button(bb, text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
+        ttk.Button(bb, style="Accent.TButton", text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
         salir = _salida_segura(self, lambda: [self.v_peso.get()] + [t for t in (
             tuple(v.get() for v in vs) for vs in self.filas) if any(t)], "Lotes")
         ttk.Button(bb, text="Cancelar", command=salir).pack(side=tk.RIGHT, padx=6)
-        self.lbl_tot = ttk.Label(bb, foreground="#16324F")
+        self.lbl_tot = ttk.Label(bb, style="Info.TLabel")
         self.lbl_tot.pack(side=tk.LEFT, padx=10)
         self.v_peso.trace_add("write", lambda *a: self._totales())
         self._totales()
@@ -1278,7 +1296,7 @@ class BorradoresDialog(tk.Toplevel):
         self._leer()
         ttk.Label(self, text="El programa guarda solo cada COA en preparación. Elige uno para retomarlo. "
                              "Clic en un encabezado para ordenar.",
-                  foreground="gray").pack(anchor=tk.W, padx=12, pady=(10, 4))
+                  style="Nota.TLabel").pack(anchor=tk.W, padx=12, pady=(10, 4))
         fb = ttk.Frame(self)
         fb.pack(fill=tk.X, padx=12, pady=(0, 6))
         self.q, self.v_est, self.v_cli = tk.StringVar(), tk.StringVar(value="Todos"), tk.StringVar(value="Todos")
@@ -1287,7 +1305,7 @@ class BorradoresDialog(tk.Toplevel):
                                              "Emitidos", "Respaldos"], self._llenar, 21)
         _filtro(fb, "Cliente:", self.v_cli,
                 ["Todos"] + sorted({r["cliente"] for _, r in self.lista if r["cliente"]}, key=S.fold), self._llenar, 26)
-        self.lbl_n = ttk.Label(fb, foreground="gray")
+        self.lbl_n = ttk.Label(fb, style="Nota.TLabel")
         self.lbl_n.pack(side=tk.RIGHT)
         self.tv = _tabla(self, (("g", "Guardado", 135), ("c", "Cliente", 190), ("e", "Embarque", 90),
                                 ("p", "Productos", 300), ("k", "Calidad", 150), ("m", "Micro", 60),
@@ -1297,9 +1315,9 @@ class BorradoresDialog(tk.Toplevel):
         bb = ttk.Frame(self)
         bb.pack(fill=tk.X, padx=12, pady=8)
         ttk.Button(bb, text="🗑 Borrar seleccionados", command=self._borrar).pack(side=tk.LEFT)
-        ttk.Button(bb, text="Retomar", command=self._ok).pack(side=tk.RIGHT)
+        ttk.Button(bb, style="Accent.TButton", text="Retomar", command=self._ok).pack(side=tk.RIGHT)
         ttk.Button(bb, text="Cerrar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
-        self.tv.tag_configure("listo", foreground="#15803D")
+        self.tv.tag_configure("listo", foreground=Z.color("ok"))
         _centrar(self, parent, 1120, 540)
         _atajos_lista(self, e, self.tv, self._ok)
 
@@ -1356,9 +1374,9 @@ class ListoDialog(tk.Toplevel):
         self.transient(parent)
         self.grab_set()
         self.siguiente = None
-        ttk.Label(self, text=f"✔ {len(hechos)} archivo(s) generados", foreground="#15803D",
-                  font=("Helvetica", 11, "bold")).pack(anchor=tk.W, padx=14, pady=(12, 0))
-        ttk.Label(self, text=destino, foreground="gray", wraplength=560).pack(anchor=tk.W, padx=14, pady=(0, 6))
+        ttk.Label(self, text=f"✔ {len(hechos)} archivo(s) generados", style="Ok.TLabel",
+                  font=("Segoe UI", 11, "bold")).pack(anchor=tk.W, padx=14, pady=(12, 0))
+        ttk.Label(self, text=destino, style="Nota.TLabel", wraplength=Z.px(560)).pack(anchor=tk.W, padx=14, pady=(0, 6))
         ttk.Label(self, text="Doble clic para abrir. Revisa cada PDF antes de enviarlo.").pack(anchor=tk.W, padx=14)
         self.hechos = sorted(hechos, key=lambda r: not r.lower().endswith(".pdf"))
         tv = self.tv = _tabla(self, (("a", "Archivo", 540),), min(10, max(3, len(hechos))), padx=14, pady=6)
@@ -1378,7 +1396,7 @@ class ListoDialog(tk.Toplevel):
                 side=tk.RIGHT, padx=6)
         self.bind("<Escape>", lambda e: self.destroy())
         self.update_idletasks()
-        _centrar(self, parent, max(620, self.winfo_reqwidth()), self.winfo_reqheight())
+        _centrar(self, parent, max(Z.px(620), self.winfo_reqwidth()), self.winfo_reqheight(), escalar=False)
         tv.focus_set()
 
     @staticmethod
@@ -1410,14 +1428,14 @@ class ElegirPLDialog(tk.Toplevel):
         self.grab_set()
         self.ruta, self.hallados = "", hallados
         ttk.Label(self, text="Hay más de un PL con ese número. El más reciente está primero.",
-                  foreground="gray").pack(anchor=tk.W, padx=12, pady=(10, 6))
+                  style="Nota.TLabel").pack(anchor=tk.W, padx=12, pady=(10, 6))
         self.tv = _tabla(self, (("n", "Archivo", 340), ("f", "Modificado", 130)), 8, "browse", ("n",), padx=12)
         T.hacer_ordenable(self.tv, self._llenar)
         self._llenar()
         self.tv.selection_set("0")
         bb = ttk.Frame(self)
         bb.pack(fill=tk.X, padx=12, pady=8)
-        ttk.Button(bb, text="Cargar", command=self._ok).pack(side=tk.RIGHT)
+        ttk.Button(bb, style="Accent.TButton", text="Cargar", command=self._ok).pack(side=tk.RIGHT)
         ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
         self.bind("<Escape>", lambda e: self.destroy())
         self.tv.bind("<Return>", lambda e: self._ok())
@@ -1463,7 +1481,7 @@ class RegistroDialog(tk.Toplevel):
         self.v_vig = tk.BooleanVar(value=True)
         ttk.Checkbutton(fb, text="Solo vigentes (sin repetidos ni reemplazados)", variable=self.v_vig,
                         command=self._llenar).pack(side=tk.LEFT, padx=10)
-        self.lbl_n = ttk.Label(fb, foreground="gray")
+        self.lbl_n = ttk.Label(fb, style="Nota.TLabel")
         self.lbl_n.pack(side=tk.RIGHT)
         self.tv = _tabla(self, [(c, c, w) for c, w in self.COLS], 18, "browse", ("Cliente", "Producto"), padx=12)
         T.hacer_ordenable(self.tv, self._llenar, "registro")
@@ -1519,7 +1537,7 @@ class ExtrasDialog(tk.Toplevel):
         self.grab_set()
         self.resultado = None
         ttk.Label(self, text="Se imprimen junto a los datos del embarque (en inglés, tal cual los escribas).",
-                  foreground="gray").pack(anchor=tk.W, padx=12, pady=(10, 4))
+                  style="Nota.TLabel").pack(anchor=tk.W, padx=12, pady=(10, 4))
         self.body = ttk.Frame(self)
         self.body.pack(fill=tk.X, padx=12)
         ttk.Label(self.body, text="Etiqueta").grid(row=0, column=0, sticky=tk.W)
@@ -1533,7 +1551,7 @@ class ExtrasDialog(tk.Toplevel):
         bb = ttk.Frame(self)
         bb.pack(fill=tk.X, padx=12, pady=8)
         ttk.Button(bb, text="+ Campo", command=lambda: self._fila("", "")).pack(side=tk.LEFT)
-        ttk.Button(bb, text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
+        ttk.Button(bb, style="Accent.TButton", text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
         ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
         _centrar(self, parent, 520, 320)
 
@@ -1563,10 +1581,10 @@ class SelectorFicha(tk.Toplevel):
         self.grab_set()
         self.store, self.cliente, self.producto = store, cliente, producto
         self.codigo = None
-        ttk.Label(self, text="Producto del PL:", foreground="gray").pack(anchor=tk.W, padx=12, pady=(10, 0))
-        ttk.Label(self, text=producto, font=("Helvetica", 10, "bold")).pack(anchor=tk.W, padx=12)
+        ttk.Label(self, text="Producto del PL:", style="Nota.TLabel").pack(anchor=tk.W, padx=12, pady=(10, 0))
+        ttk.Label(self, text=producto, font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, padx=12)
         ttk.Label(self, text="Las primeras son las más probables. La elección queda guardada para los próximos PL.",
-                  foreground="#16324F").pack(anchor=tk.W, padx=12, pady=(2, 6))
+                  style="Info.TLabel").pack(anchor=tk.W, padx=12, pady=(2, 6))
         fb = ttk.Frame(self)
         fb.pack(fill=tk.X, padx=12)
         self.q, self.v_car, self.v_tipo = tk.StringVar(), tk.StringVar(value="Todas"), tk.StringVar(value="Todos")
@@ -1582,7 +1600,7 @@ class SelectorFicha(tk.Toplevel):
         self.det.pack(fill=tk.X, padx=12)
         bb = ttk.Frame(self)
         bb.pack(fill=tk.X, padx=12, pady=8)
-        ttk.Button(bb, text="Usar esta ficha", command=self._ok).pack(side=tk.RIGHT)
+        ttk.Button(bb, style="Accent.TButton", text="Usar esta ficha", command=self._ok).pack(side=tk.RIGHT)
         ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
         if permitir_sin_ficha:
             ttk.Button(bb, text="Sin ficha (todo manual)", command=self._ninguna).pack(side=tk.LEFT, padx=(0, 6))
@@ -1647,8 +1665,8 @@ class CalidadDialog(tk.Toplevel):
         self.store, self.ficha, self.producto = store, ficha, producto
         self.resultado = None
         self.nota_mix = bool((previo or {}).get("nota_mix"))
-        ttk.Label(self, text=producto, font=("Helvetica", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(10, 0))
-        self.lbl_ficha = ttk.Label(self, foreground="gray", wraplength=820)
+        ttk.Label(self, text=producto, font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(10, 0))
+        self.lbl_ficha = ttk.Label(self, style="Nota.TLabel", wraplength=Z.px(820))
         self.lbl_ficha.pack(anchor=tk.W, padx=12, pady=(0, 6))
         cont = ttk.Frame(self)
         cont.pack(fill=tk.BOTH, expand=True, padx=12)
@@ -1661,7 +1679,7 @@ class CalidadDialog(tk.Toplevel):
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.LEFT, fill=tk.Y)
         for i, t in enumerate(("Parámetro", "Límite", "Resultado")):
-            ttk.Label(self.sf, text=t, font=("Helvetica", 9, "bold")).grid(row=0, column=i, sticky=tk.W, padx=4)
+            ttk.Label(self.sf, text=t, font=("Segoe UI", 9, "bold")).grid(row=0, column=i, sticky=tk.W, padx=4)
         self.filas = []
         self._fila_n = 0
         if previo and previo.get("orden"):
@@ -1679,8 +1697,8 @@ class CalidadDialog(tk.Toplevel):
         ttk.Button(bb, text="+ Parámetro", command=lambda: self._fila("", "", "")).pack(side=tk.LEFT)
         ttk.Button(bb, text="📚 Cargar estándar de una ficha…", command=self._elegir_ficha).pack(side=tk.LEFT, padx=6)
         ttk.Button(bb, text="Vacíos = 0", command=self._ceros).pack(side=tk.LEFT)
-        ttk.Label(bb, text="El % se agrega solo cuando el límite está en %.", foreground="gray").pack(side=tk.LEFT, padx=8)
-        ttk.Button(bb, text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
+        ttk.Label(bb, text="El % se agrega solo cuando el límite está en %.", style="Nota.TLabel").pack(side=tk.LEFT, padx=8)
+        ttk.Button(bb, style="Accent.TButton", text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
         salir = _salida_segura(self, lambda: [(f["vn"].get(), f["vl"].get(), f["vr"].get()) for f in self.filas
                                               if not f["borrada"]], "Calidad")
         ttk.Button(bb, text="Cancelar", command=salir).pack(side=tk.RIGHT, padx=6)
@@ -1751,7 +1769,7 @@ class CalidadDialog(tk.Toplevel):
         bx.grid(row=r, column=4, padx=2)
         fila["widgets"] += [b0, bx]
         if orig is not None and orig != limite:
-            lb = ttk.Label(self.sf, text="promedio", foreground="#16324F")
+            lb = ttk.Label(self.sf, text="promedio", style="Info.TLabel")
             lb.grid(row=r, column=6, sticky=tk.W)
             fila["widgets"].append(lb)
         import coa3_revisor as V
@@ -1766,7 +1784,7 @@ class CalidadDialog(tk.Toplevel):
             bc.grid(row=r, column=5, padx=2)
             fila["widgets"].append(bc)
         if motivos and limite:
-            lw = ttk.Label(self.sf, text="⚠ revisar", foreground="#B45309")
+            lw = ttk.Label(self.sf, text="⚠ revisar", style="Aviso.TLabel")
             lw.grid(row=r, column=7, sticky=tk.W, padx=4)
             lw.bind("<Button-1>", lambda e, m="; ".join(motivos): messagebox.showinfo(
                 "Límite para revisar", m + "\n\nCorrígelo aquí para este COA, o en 📚 Fichas → Revisar límites "
@@ -1871,7 +1889,7 @@ class OpcionesDialog(tk.Toplevel):
         self.resultado = None
         prev = previo or {}
         r = store.reglas
-        ttk.Label(self, text=producto, font=("Helvetica", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(10, 4))
+        ttk.Label(self, text=producto, font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(10, 4))
         nb = ttk.Notebook(self)
         nb.pack(fill=tk.BOTH, expand=True, padx=12, pady=4)
 
@@ -1894,7 +1912,7 @@ class OpcionesDialog(tk.Toplevel):
         ttk.Label(fp, text="Texto que se imprime (editable):").pack(anchor=tk.W, padx=10, pady=(10, 2))
         ttk.Entry(fp, textvariable=self.v_texto, width=95).pack(anchor=tk.W, padx=10)
         if organico_def:
-            ttk.Label(fp, text="La ficha o el nombre indican producto orgánico.", foreground="gray").pack(
+            ttk.Label(fp, text="La ficha o el nombre indican producto orgánico.", style="Nota.TLabel").pack(
                 anchor=tk.W, padx=10, pady=6)
 
         # --- organoléptico
@@ -1911,12 +1929,12 @@ class OpcionesDialog(tk.Toplevel):
         fm = ttk.Frame(nb)
         nb.add(fm, text="  Microbiología (specs)  ")
         ttk.Label(fm, text=f"Formato: {formato_nombre}. Desmarca para no imprimir un parámetro; puedes cambiar el "
-                           "nombre de la columna y la especificación.", foreground="gray", wraplength=780).pack(
+                           "nombre de la columna y la especificación.", style="Nota.TLabel", wraplength=Z.px(780)).pack(
             anchor=tk.W, padx=10, pady=(8, 4))
         mb = ttk.Frame(fm)
         mb.pack(fill=tk.X, padx=10)
         for i, t in enumerate(("Imprimir", "Columna (nombre)", "Especificación", "Origen")):
-            ttk.Label(mb, text=t, font=("Helvetica", 8, "bold")).grid(row=0, column=i, sticky=tk.W, padx=3)
+            ttk.Label(mb, text=t, font=("Segoe UI", 8, "bold")).grid(row=0, column=i, sticky=tk.W, padx=3)
         from coa3_specs import clave_std_param
         fmt = config.get("micro_formats", {}).get(formato_nombre, {})
         pm = prev.get("micro", {})
@@ -1937,12 +1955,12 @@ class OpcionesDialog(tk.Toplevel):
             ttk.Checkbutton(mb, variable=vi).grid(row=i, column=0)
             ttk.Entry(mb, textvariable=vn, width=22).grid(row=i, column=1, padx=3, pady=1)
             ttk.Entry(mb, textvariable=vs, width=36).grid(row=i, column=2, padx=3, pady=1)
-            ttk.Label(mb, text=origen[:40], foreground="gray").grid(row=i, column=3, sticky=tk.W, padx=3)
+            ttk.Label(mb, text=origen[:40], style="Nota.TLabel").grid(row=i, column=3, sticky=tk.W, padx=3)
             self.micro[p["clave"]] = (vi, vn, vs)
 
         bb = ttk.Frame(self)
         bb.pack(fill=tk.X, padx=12, pady=8)
-        ttk.Button(bb, text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
+        ttk.Button(bb, style="Accent.TButton", text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
         ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
         _centrar(self, parent, 860, 520)
 
@@ -2013,7 +2031,7 @@ class AjustesDialog(tk.Toplevel):
             ttk.Entry(dc, textvariable=v, width=14).grid(row=0, column=i * 2 + 1, sticky=tk.W, pady=4)
             self.v_doc[k] = v
         ttk.Label(dc, text="Déjalos vacíos hasta que Control Documental los asigne; vacíos no se imprimen.",
-                  foreground="gray").grid(row=1, column=0, columnspan=8, sticky=tk.W, padx=8, pady=(0, 4))
+                  style="Nota.TLabel").grid(row=1, column=0, columnspan=8, sticky=tk.W, padx=8, pady=(0, 4))
         self.v_rangos = tk.BooleanVar(value=bool(a.get("mostrar_rangos_fechas", False)))
         ttk.Checkbutton(self, text="Mostrar 'Production' y 'Best before' en el recuadro del producto "
                                    "(las fechas siempre van en el detalle de lotes)",
@@ -2043,7 +2061,7 @@ class AjustesDialog(tk.Toplevel):
                                                                                               pady=4)
         bb = ttk.Frame(self)
         bb.pack(fill=tk.X, padx=12, pady=8)
-        ttk.Button(bb, text="Guardar", command=self._guardar).pack(side=tk.RIGHT)
+        ttk.Button(bb, style="Accent.TButton", text="Guardar", command=self._guardar).pack(side=tk.RIGHT)
         ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
         _centrar(self, parent, 900, 720)
 
@@ -2135,7 +2153,7 @@ class ReglasDialog(tk.Toplevel):
                          ("mas_estricta", "La más estricta de las dos")):
             ttk.Radiobutton(pf, text=txt, value=val, variable=self.prio).pack(anchor=tk.W, padx=8, pady=1)
         ttk.Label(pf, text="Si la ficha no trae un parámetro (ej. Hepatitis A), se usa el de la plantilla antigua.",
-                  foreground="gray").pack(anchor=tk.W, padx=8, pady=(2, 6))
+                  style="Nota.TLabel").pack(anchor=tk.W, padx=8, pady=(2, 6))
 
         ef = ttk.LabelFrame(self, text=" Excepciones (mandan sobre todo lo anterior) ")
         ef.pack(fill=tk.BOTH, expand=True, padx=12, pady=6)
@@ -2166,7 +2184,7 @@ class ReglasDialog(tk.Toplevel):
             ttk.Entry(tf, textvariable=var, width=80).grid(row=i, column=1, sticky=tk.W, pady=2)
         bb = ttk.Frame(self)
         bb.pack(fill=tk.X, padx=12, pady=8)
-        ttk.Button(bb, text="Guardar", command=self._guardar).pack(side=tk.RIGHT)
+        ttk.Button(bb, style="Accent.TButton", text="Guardar", command=self._guardar).pack(side=tk.RIGHT)
         ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
         _centrar(self, parent, 860, 560)
 
@@ -2216,12 +2234,12 @@ class ValoresDialog(tk.Toplevel):
         self.transient(parent)
         self.grab_set()
         self.resultado = None
-        ttk.Label(self, text=parametro or "Límite", font=("Helvetica", 10, "bold")).pack(anchor=tk.W, padx=14, pady=(10, 0))
-        ttk.Label(self, text=f"Actual: {limite}", foreground="gray", wraplength=520).pack(anchor=tk.W, padx=14)
+        ttk.Label(self, text=parametro or "Límite", font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, padx=14, pady=(10, 0))
+        ttk.Label(self, text=f"Actual: {limite}", style="Nota.TLabel", wraplength=Z.px(520)).pack(anchor=tk.W, padx=14)
         self.body = ttk.Frame(self)
         self.body.pack(fill=tk.X, padx=14, pady=(8, 2))
         for i, t in enumerate(("Usar", "Valor", "Qué mide (opcional)")):
-            ttk.Label(self.body, text=t, font=("Helvetica", 8, "bold")).grid(row=0, column=i, sticky=tk.W, padx=3)
+            ttk.Label(self.body, text=t, font=("Segoe UI", 8, "bold")).grid(row=0, column=i, sticky=tk.W, padx=3)
         claves = S.fold(parametro or "")
         self.sugeridas = [x for k, xs in self.ETIQUETAS.items() if k in claves for x in xs]
         self.filas = []
@@ -2235,7 +2253,7 @@ class ValoresDialog(tk.Toplevel):
             anchor=tk.W, padx=8, pady=(4, 0))
         l1 = ttk.Frame(fp)
         l1.pack(fill=tk.X, padx=8, pady=6)
-        self.lbl_prom = ttk.Label(l1, font=("Helvetica", 12, "bold"), wraplength=360)
+        self.lbl_prom = ttk.Label(l1, font=("Segoe UI", 12, "bold"), wraplength=Z.px(360))
         self.lbl_prom.pack(side=tk.LEFT)
         self.b_prom = ttk.Button(l1, text="Usar promedio", command=lambda: self._usar(self._prom))
         self.b_prom.pack(side=tk.RIGHT)
@@ -2243,11 +2261,11 @@ class ValoresDialog(tk.Toplevel):
         fe.pack(fill=tk.X, padx=14, pady=4)
         l2 = ttk.Frame(fe)
         l2.pack(fill=tk.X, padx=8, pady=6)
-        self.lbl_etq = ttk.Label(l2, wraplength=360)
+        self.lbl_etq = ttk.Label(l2, wraplength=Z.px(360))
         self.lbl_etq.pack(side=tk.LEFT)
         self.b_etq = ttk.Button(l2, text="Usar así", command=lambda: self._usar(self._etq))
         self.b_etq.pack(side=tk.RIGHT)
-        ttk.Label(self, foreground="#B45309", wraplength=520, justify=tk.LEFT, text=(
+        ttk.Label(self, style="Aviso.TLabel", wraplength=Z.px(520), justify=tk.LEFT, text=(
             "Si los valores miden cosas distintas (por ejemplo, 5% claro/oscuro y 0% verde), la ficha exige cada uno "
             "por separado: ahí conviene ponerles nombre, porque el promedio no es un límite de la ficha.")).pack(
             anchor=tk.W, padx=14, pady=(4, 0))
@@ -2255,7 +2273,7 @@ class ValoresDialog(tk.Toplevel):
         self.bind("<Escape>", lambda e: self.destroy())
         self._ver()
         self.update_idletasks()
-        _centrar(self, parent, max(560, self.winfo_reqwidth()), self.winfo_reqheight() + 10)
+        _centrar(self, parent, max(Z.px(560), self.winfo_reqwidth()), self.winfo_reqheight() + 10, escalar=False)
 
     def _fila(self, valor, etiqueta):
         r = len(self.filas) + 1
@@ -2275,7 +2293,7 @@ class ValoresDialog(tk.Toplevel):
             return
         usados = [(v.get(), e.get()) for u, v, e in self.filas if u.get() and v.get().strip()]
         self._prom, error = self.V.promediar([v for v, _ in usados], self.v_red.get())
-        self.lbl_prom.configure(text=self._prom or error, foreground="#16324F" if self._prom else "#B45309")
+        self.lbl_prom.configure(text=self._prom or error, style="Info.TLabel" if self._prom else "Aviso.TLabel")
         self.b_prom.state(["!disabled" if self._prom else "disabled"])
         self._etq = self.V.con_etiquetas(usados)
         self.lbl_etq.configure(text=self._etq or "—")
@@ -2303,7 +2321,7 @@ class RevisorDialog(tk.Toplevel):
         self.transient(parent)
         self.grab_set()
         self.cambios, self.deshacer, self.grupos, self._sel_previa, self._auto = 0, [], {}, set(), ""
-        ttk.Label(self, wraplength=1130, justify=tk.LEFT, text=(
+        ttk.Label(self, wraplength=Z.px(1130), justify=tk.LEFT, text=(
             "1) Selecciona una o varias filas (Ctrl o Shift + clic).  2) Escribe el nuevo límite abajo, o usa la "
             "sugerencia o la calculadora.  3) Aplica: el cambio va a todo lo seleccionado. Con «Agrupar iguales», una fila "
             "reúne todas las fichas que dicen lo mismo.")).pack(anchor=tk.W, padx=12, pady=(10, 6))
@@ -2323,7 +2341,7 @@ class RevisorDialog(tk.Toplevel):
         ttk.Checkbutton(fc, text="Agrupar iguales", variable=self.v_grupo, command=self._llenar).pack(side=tk.LEFT)
         ttk.Checkbutton(fc, text="Mostrar todos los límites, no solo los por revisar", variable=self.v_todos,
                         command=self._calcular).pack(side=tk.LEFT, padx=12)
-        self.lbl_n = ttk.Label(fc, foreground="gray")
+        self.lbl_n = ttk.Label(fc, style="Nota.TLabel")
         self.lbl_n.pack(side=tk.RIGHT)
         # la parte de abajo se arma antes que la tabla para que nunca quede fuera de la ventana
         bb = ttk.Frame(self)
@@ -2336,24 +2354,24 @@ class RevisorDialog(tk.Toplevel):
         self.b_des.pack(side=tk.LEFT)
         self.b_des.state(["disabled"])
         ttk.Button(bb, text="Cerrar", command=self.destroy).pack(side=tk.RIGHT)
-        self.lbl_prog = ttk.Label(bb, foreground="gray")
+        self.lbl_prog = ttk.Label(bb, style="Nota.TLabel")
         self.lbl_prog.pack(side=tk.RIGHT, padx=8)
         det = ttk.LabelFrame(self, text=" Selección ")
         det.pack(side=tk.BOTTOM, fill=tk.X, padx=12, pady=4)
-        self.lbl_det = ttk.Label(det, foreground="gray", wraplength=1110, justify=tk.LEFT)
+        self.lbl_det = ttk.Label(det, style="Nota.TLabel", wraplength=Z.px(1110), justify=tk.LEFT)
         self.lbl_det.pack(anchor=tk.W, padx=8, pady=(4, 2))
         fe = ttk.Frame(det)
         fe.pack(fill=tk.X, padx=8, pady=(0, 6))
         ttk.Label(fe, text="Nuevo límite:").pack(side=tk.LEFT)
         self.var_nuevo = tk.StringVar()
-        self.b_apl = ttk.Button(fe, text="✔ Aplicar", command=self._aplicar)
+        self.b_apl = ttk.Button(fe, style="Accent.TButton", text="✔ Aplicar", command=self._aplicar)
         self.b_apl.pack(side=tk.RIGHT)
         ttk.Button(fe, text="🧮 Calculadora", command=self._calculadora).pack(side=tk.RIGHT, padx=4)
         self.e_nuevo = ttk.Entry(fe, textvariable=self.var_nuevo)
         self.e_nuevo.pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
         self.e_nuevo.bind("<Return>", lambda e: self._aplicar())
         self.tree = _tabla(self, self.COLS, 14, "extended", ("producto", "limite", "sugerencia", "motivo"), padx=12, pady=6)
-        self.tree.tag_configure("sin", foreground="#B45309")
+        self.tree.tag_configure("sin", foreground=Z.color("aviso"))
         T.hacer_ordenable(self.tree, self._llenar)
         self.tree.bind("<<TreeviewSelect>>", self._al_seleccionar)
         self._calcular()
@@ -2593,7 +2611,7 @@ class FichasDialog(tk.Toplevel):
         ttk.Button(bar, text="🧠 Revisar límites…", command=self._revisar).pack(side=tk.LEFT)
         ttk.Label(self, text="La base maestra es COA3\\Base_Fichas.xlsx: puedes corregirla a mano (guárdala y ciérrala "
                              "antes de generar). Al agregar fichas nuevas solo se leen los PDF cuyo código no está en "
-                             "el Excel.", foreground="gray", wraplength=860).pack(anchor=tk.W, padx=12)
+                             "el Excel.", style="Nota.TLabel", wraplength=Z.px(860)).pack(anchor=tk.W, padx=12)
         nb = ttk.Notebook(self)
         nb.pack(fill=tk.BOTH, expand=True, padx=12, pady=6)
         f1, f2 = ttk.Frame(nb), ttk.Frame(nb)
@@ -2617,7 +2635,7 @@ class FichasDialog(tk.Toplevel):
         ttk.Button(bf, text="✏ Ver / editar límites", command=self._editar).pack(side=tk.LEFT)
         ttk.Button(bf, text="📄 Ver ficha (PDF)", command=lambda: self.tv.selection() and _abrir_ficha_pdf(
             self, self.store, self.tv.selection()[0])).pack(side=tk.LEFT, padx=4)
-        self.lbl_n = ttk.Label(bf, foreground="gray")
+        self.lbl_n = ttk.Label(bf, style="Nota.TLabel")
         self.lbl_n.pack(side=tk.RIGHT)
         sm = ttk.Frame(f2)
         sm.pack(fill=tk.X, pady=4)

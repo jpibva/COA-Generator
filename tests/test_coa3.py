@@ -229,3 +229,31 @@ def test_registro_vigente():
     f = lambda n, r="": {"N° COA": n, "Reemplaza a": r}
     filas = [f("A-01"), f("A-01"), f("B-01"), f("B-01-R02", "B-01")]
     assert R.vigentes(filas) == [filas[1], filas[3]] and R.vigentes(filas)[0] is filas[1]
+
+
+def test_temas_se_leen_y_se_aplican():
+    import tkinter as tk
+    from tkinter import ttk
+
+    import pytest
+    import coa_tema as Z
+    for nombre in Z.TEMAS:
+        c = Z.paleta(nombre)
+        for k in ("fg", "nota", "info", "ok", "aviso", "mal"):
+            assert min(Z.contraste(c[k], c[f]) for f in ("bg", "campo", "alt")) >= 4.5, (nombre, k)
+        assert Z.contraste(c["accent"], c["accent_txt"]) >= 4.5, nombre
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("sin pantalla")
+    try:
+        for w in (ttk.Button, ttk.Entry, ttk.Combobox, ttk.Checkbutton, ttk.Radiobutton, ttk.Treeview, ttk.Notebook,
+                  ttk.Labelframe, ttk.Scrollbar, ttk.Progressbar, tk.Text, tk.Menu):
+            x = w(root)
+            if w is not tk.Menu:
+                x.pack()
+        for nombre in list(Z.TEMAS) * 2:
+            Z.aplicar(root, nombre)
+            root.update()
+    finally:
+        root.destroy()

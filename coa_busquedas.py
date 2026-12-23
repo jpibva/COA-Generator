@@ -4,6 +4,8 @@ import os
 import tkinter as tk
 from tkinter import ttk, messagebox
 
+import coa_tema as Z
+
 
 def _sort_key(valor):
     txt = str(valor or "").strip()
@@ -19,7 +21,8 @@ class _BuscadorBase(tk.Toplevel):
     def __init__(self, parent, titulo, columnas, anchos, geometry="900x460"):
         super().__init__(parent)
         self.title(titulo)
-        self.geometry(geometry)
+        w, h = (Z.px(int(x)) for x in geometry.split('x'))
+        self.geometry(f"{w}x{h}")
         self.transient(parent)
         self.filas = []        # [(valores_tupla, payload)]
 
@@ -40,10 +43,10 @@ class _BuscadorBase(tk.Toplevel):
         self.body.pack(fill=tk.BOTH, expand=True, padx=10)
         tframe = ttk.Frame(self.body)
         tframe.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.tree = ttk.Treeview(tframe, columns=columnas, show="headings", height=14)
+        self.tree = ttk.Treeview(tframe, columns=columnas, show="headings", height=5)
         for col, ancho in zip(columnas, anchos):
             self.tree.heading(col, text=f"{col} ↕", command=lambda c=col: self._ordenar(c, False))
-            self.tree.column(col, width=ancho, anchor="w")
+            self.tree.column(col, width=Z.px(ancho), anchor="w")
         sb = ttk.Scrollbar(tframe, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)

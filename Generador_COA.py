@@ -25,6 +25,7 @@ from tkinter import ttk, filedialog, messagebox
 from docx import Document
 from PIL import Image, ImageTk
 
+import coa_tema as Z
 from coa_config import APP_DIR, APP_VERSION, config, setup_logging
 from coa_formats import DEFAULT_BRAND_MAP, DEFAULT_CLIENT_MAP
 from coa_template_match import is_mix_text, score_template_candidate
@@ -96,18 +97,6 @@ def registrar_coa(filas):
     return _storage_registrar_coa(filas, APP_DIR)
 
 
-# Paletas de la app: los nombres del selector salen de estas claves.
-TEMAS = {
-    "Frutiger Aero":     {"bg": "#D4E6F1", "bg2": "#EAF2F8", "accent": "#3498DB", "fg": "#154360", "entry_bg": "#FFFFFF", "entry_fg": "#154360", "success": "#1E7C42", "done_bg": "#C8DFF0", "btn_txt": "white", "status": "#255F96", "work": "#1A4F7A"},
-    "Naranja Atardecer": {"bg": "#FDF2E9", "bg2": "#FEF9E7", "accent": "#E67E22", "fg": "#6E2C00", "entry_bg": "#FFFFFF", "entry_fg": "#6E2C00", "success": "#D35400", "done_bg": "#FDEBD0", "btn_txt": "white", "status": "#BA4A00", "work": "#873600"},
-    "Modo Oscuro Pro":   {"bg": "#121212", "bg2": "#1E1E1E", "accent": "#BB86FC", "fg": "#E0E0E0", "entry_bg": "#2C2C2C", "entry_fg": "#FFFFFF", "success": "#03DAC6", "done_bg": "#272727", "btn_txt": "black", "status": "#000000", "work": "#121212"},
-    "Cyberpunk":         {"bg": "#0B0C10", "bg2": "#1F2833", "accent": "#66FCF1", "fg": "#C5C6C7", "entry_bg": "#121212", "entry_fg": "#66FCF1", "success": "#45A29E", "done_bg": "#1A1A1D", "btn_txt": "black", "status": "#0B0C10", "work": "#000000"},
-    "Rojo Carmesí":      {"bg": "#FDEDEC", "bg2": "#FADBD8", "accent": "#E74C3C", "fg": "#78281F", "entry_bg": "#FFFFFF", "entry_fg": "#78281F", "success": "#B03A2E", "done_bg": "#F5B7B1", "btn_txt": "white", "status": "#943126", "work": "#641E16"},
-    "Celeste Menta":     {"bg": "#E0F7FA", "bg2": "#E0F2F1", "accent": "#00ACC1", "fg": "#004D40", "entry_bg": "#FFFFFF", "entry_fg": "#004D40", "success": "#00796B", "done_bg": "#B2DFDB", "btn_txt": "white", "status": "#006064", "work": "#004D40"},
-    "Azul GitHub":       {"bg": "#F6F8FA", "bg2": "#FFFFFF", "accent": "#0969DA", "fg": "#24292F", "entry_bg": "#F6F8FA", "entry_fg": "#24292F", "success": "#2DA44E", "done_bg": "#EAF0F6", "btn_txt": "white", "status": "#24292F", "work": "#1F2328"},
-    "Nordic Slate":      {"bg": "#2E3440", "bg2": "#3B4252", "accent": "#88C0D0", "fg": "#ECEFF4", "entry_bg": "#434C5E", "entry_fg": "#ECEFF4", "success": "#A3BE8C", "done_bg": "#434C5E", "btn_txt": "black", "status": "#2E3440", "work": "#2E3440"}
-}
-
 class COAGeneratorApp:
     def _crear_boton_icono(self, parent, text, icon_name, command, state=tk.NORMAL, style="TButton", size=(20, 20), emoji=""):
         """Intenta cargar un PNG de la carpeta 'iconos', si no existe, usa el emoji de respaldo."""
@@ -142,39 +131,16 @@ class COAGeneratorApp:
     def _aplicar_tema(self, nombre_tema, guardar=False):
         """Aplica la paleta de colores inmersiva a ABSOLUTAMENTE TODOS los widgets."""
 
-        t = TEMAS.get(nombre_tema, TEMAS["Frutiger Aero"])
-        self.current_theme_colors = t  # Guardamos el tema actual en memoria
-
-        style = ttk.Style()
-        style.theme_use("clam")
-
-        self.root.configure(bg=t["bg"])
-        style.configure(".", background=t["bg"], foreground=t["fg"], font=("Segoe UI", 9))
-        style.configure("TFrame", background=t["bg"])
-        style.configure("TLabel", background=t["bg"], foreground=t["fg"])
-        
-        style.configure("TNotebook", background=t["bg"])
-        style.configure("TNotebook.Tab", background=t["bg2"], foreground=t["fg"], padding=(12, 4))
-        style.map("TNotebook.Tab", background=[("selected", t["bg"])], foreground=[("selected", t["accent"])])
-        
-        style.configure("TLabelframe", background=t["bg2"], bordercolor=t["accent"], borderwidth=1)
-        style.configure("TLabelframe.Label", background=t["bg2"], foreground=t["fg"], font=("Segoe UI", 9, "bold"))
-        
-        style.configure("TButton", background=t["bg2"], foreground=t["fg"], font=("Segoe UI", 9, "bold"))
-        style.map("TButton", background=[("active", t["accent"])], foreground=[("active", t["btn_txt"])])
-        style.configure("Accent.TButton", background=t["accent"], foreground=t["btn_txt"], font=("Segoe UI", 10, "bold"))
-
-        # Arreglo de contraste para cajas de texto y comboboxes
-        style.configure("TEntry", fieldbackground=t["entry_bg"], foreground=t["entry_fg"])
-        style.configure("TCombobox", fieldbackground=t["entry_bg"], foreground=t["entry_fg"])
-        style.map("TCombobox", fieldbackground=[("readonly", t["entry_bg"])])
+        Z.aplicar(self.root, nombre_tema)
+        t = Z.C
+        self.current_theme_colors = t
 
         # Actualización forzada de elementos específicos
         if hasattr(self, "_gen_canvas"):
             self._gen_canvas.configure(bg=t["bg"])
             
         if hasattr(self, "summary_text"):
-            self.summary_text.configure(bg=t["entry_bg"], fg=t["entry_fg"], selectbackground=t["accent"])
+            self.summary_text.configure(bg=t["campo"], fg=t["campo_fg"], selectbackground=t["accent"])
 
         if hasattr(self, "status_label") and hasattr(self, "work_label"):
             self.status_label.master.configure(bg=t["status"])
@@ -189,13 +155,12 @@ class COAGeneratorApp:
         if guardar:
             config["tema_visual"] = nombre_tema
             save_config(config)
-            messagebox.showinfo("Tema Guardado", f"El tema '{nombre_tema}' se ha guardado como predeterminado.")
+            if guardar != "sin aviso":
+                messagebox.showinfo("Tema Guardado", f"El tema '{nombre_tema}' se ha guardado como predeterminado.")
     def __init__(self, root):
         self.root = root
         self.root.title(f"Generador de Certificados de Análisis (COA)  ·  v{APP_VERSION}")
-        self.root.geometry("860x800")
-        self.root.minsize(700, 600)
-
+        
         self.pdf_path            = tk.StringVar()
         self.output_folder       = tk.StringVar(value=config.get("output_folder", ""))
         self.last_generated_file = None
@@ -211,96 +176,11 @@ class COAGeneratorApp:
         self.last_generated_files = []
         self._quality_frames     = {}
 
-        style = ttk.Style()
-        try:
-            style.theme_use("clam")
-        except Exception:
-            pass
-
-# ── Paleta Real Frutiger Aero (Burbujas, Cristal y Naturaleza) ─────
-        BG        = "#D4E6F1"   # Fondo principal: Celeste cielo/agua
-        BG2       = "#EAF2F8"   # Paneles internos: Celeste casi transparente
-        PANEL     = "#FFFFFF"   # Blanco puro para contrastar
-        ACCENT    = "#3498DB"   # Azul brillante (burbuja principal)
-        ACCENT2   = "#5DADE2"   # Celeste brillante (hover/brillo)
-        ACCENT_LT = "#AED6F6"   # Celeste suave
-        FG        = "#154360"   # Texto azul marino profundo
-        FG_MID    = "#21618C"   # Texto secundario
-        FG_DIS    = "#85C1E9"   # Texto desactivado
-        BORDER    = "#85C1E9"   # Bordes cristalinos
-        SUCCESS   = "#2ECC71"   # Verde vibrante (naturaleza)
-
-        self.root.configure(bg=BG)
-
-        style.configure(".",
-            background=BG, foreground=FG,
-            font=("Segoe UI", 9), borderwidth=0)
-
-        style.configure("TFrame", background=BG)
-        style.configure("TLabel", background=BG, foreground=FG, font=("Segoe UI", 9))
-
-        # Pestañas (Efecto solapa con relieve)
-        style.configure("TNotebook", background=BG)
-        style.configure("TNotebook.Tab",
-            background=ACCENT_LT, foreground=FG_MID,
-            font=("Segoe UI", 9), padding=(14, 5), relief="raised", borderwidth=2)
-        style.map("TNotebook.Tab",
-            background=[("selected", PANEL)],
-            foreground=[("selected", ACCENT)],
-            font=[("selected", ("Segoe UI", 9, "bold"))],
-            padding=[("selected", (16, 7))])
-
-        # Cajas (Efecto panel de cristal con borde doble/ridge)
-        style.configure("TLabelframe",
-            background=BG2, relief="ridge", borderwidth=3, bordercolor=ACCENT_LT)
-        style.configure("TLabelframe.Label",
-            background=BG2, foreground=FG, font=("Segoe UI", 9, "bold"))
-
-        # Botones (EFECTO BURBUJA / 3D)
-        style.configure("TButton",
-            background=ACCENT_LT, foreground=FG, font=("Segoe UI", 9, "bold"),
-            padding=(10, 5), relief="raised", borderwidth=3)
-        style.map("TButton",
-            background=[("active", ACCENT2)],
-            relief=[("pressed", "sunken")])  # Se hunde al hacer clic
-
-        # Entradas de texto (Efecto hundido 3D)
-        style.configure("TEntry",
-            fieldbackground="white", foreground=FG,
-            padding=(6, 4), relief="sunken", borderwidth=2)
-        style.map("TEntry", fieldbackground=[("focus", "#E8F8F5")])
-
-        style.configure("TCombobox",
-            fieldbackground="white", foreground=FG,
-            padding=(6, 4), relief="sunken", borderwidth=2)
-        style.map("TCombobox", fieldbackground=[("readonly", "white")])
-
-        # Botón Grande (Burbuja Azul Vibrante)
-        style.configure("Accent.TButton",
-            background=ACCENT, foreground="white",
-            font=("Segoe UI", 10, "bold"), padding=(14, 7), relief="raised", borderwidth=4)
-        style.map("Accent.TButton",
-            background=[("active", "#2980B9"), ("disabled", ACCENT_LT)],
-            relief=[("pressed", "sunken")])
-
-        # Botón Éxito (Burbuja Verde Naturaleza)
-        style.configure("Success.TButton",
-            background=SUCCESS, foreground="white",
-            font=("Segoe UI", 9, "bold"), padding=(10, 5), relief="raised", borderwidth=3)
-        style.map("Success.TButton",
-            background=[("active", "#27AE60")],
-            relief=[("pressed", "sunken")])
-
-        # Botones Pequeños
-        style.configure("Small.TButton",
-            background=ACCENT_LT, foreground=FG,
-            font=("Segoe UI", 8), padding=(6, 3), relief="raised", borderwidth=2)
-        style.map("Small.TButton",
-            background=[("active", ACCENT2)],
-            relief=[("pressed", "sunken")])
-
-        style.configure("TSeparator", background=BORDER)
-        style.configure("TScrollbar", background=ACCENT_LT, troughcolor=BG2, arrowcolor=FG, borderwidth=2, relief="raised")
+        Z.aplicar(root, config.get("tema_visual", Z.POR_DEFECTO))
+        an = min(Z.px(1180), root.winfo_screenwidth() - 40)
+        al = min(Z.px(800), root.winfo_screenheight() - 100)
+        root.geometry(f"{an}x{al}+{(root.winfo_screenwidth() - an) // 2}+{max(0, (root.winfo_screenheight() - al) // 2 - 30)}")
+        root.minsize(min(Z.px(1000), an), min(Z.px(600), al))
 
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=(8,0))
@@ -333,14 +213,13 @@ class COAGeneratorApp:
         if getattr(self, "tab_coa3", None) is not None:
             self.notebook.select(self.tab_coa3)
         
-        # 3. Botón Acerca de (con estilo Burbuja Frutiger Aero)
-        kw_info = {"text": " Acerca de", "bg": "#3498DB", "fg": "white", 
-                   "relief": "raised", "borderwidth": 2, "font": ("Segoe UI", 8, "bold"), 
-                   "cursor": "hand2", "command": self._open_about, "padx": 8, "pady": 3}
-        if img_inf: kw_info.update({"image": img_inf, "compound": tk.LEFT})
-            
-        about_btn = tk.Button(root, **kw_info)
-        about_btn.place(relx=1.0, rely=0.0, anchor="ne", x=-4, y=4)
+        # 3. Menú "Más" del generador: temas y acerca de
+        self.tema_var = tk.StringVar(value=config.get("tema_visual", Z.POR_DEFECTO))
+        if getattr(self, "tab_coa3", None) is not None:
+            for nombre in Z.TEMAS:
+                self.tab_coa3.menu_tema.add_radiobutton(label=nombre, value=nombre, variable=self.tema_var,
+                                                        command=lambda: self._aplicar_tema(self.tema_var.get(), guardar="sin aviso"))
+            self.tab_coa3.menu_mas.add_command(label="ⓘ  Acerca de", command=self._open_about)
 
         self._build_generator_tab()
         self._build_config_tab()
@@ -394,29 +273,20 @@ class COAGeneratorApp:
         win = tk.Toplevel(self.root)
         win.title("Acerca de")
         win.transient(self.root)
-        win.geometry("460x250")
         win.resizable(False, False)
-        win.configure(bg="#D4E6F1")
         win.grab_set()
+        ttk.Label(win, text="Generador COA", font=("Segoe UI", 18, "bold"), style="Info.TLabel").pack(padx=60, pady=(26, 0))
+        ttk.Label(win, text=f"Versión {APP_VERSION}", style="Nota.TLabel").pack(pady=(0, 14))
+        ttk.Label(win, text="Desarrollado por José Pablo Ibarra\nAnalista de Aseguramiento de Calidad e Inocuidad",
+                  font=("Segoe UI", 10, "bold"), justify="center").pack(padx=40)
+        ttk.Label(win, text="Herramienta interna para generación de COAs\ny registro operativo.",
+                  style="Nota.TLabel", justify="center").pack(pady=(10, 14))
+        ttk.Button(win, text="Cerrar", command=win.destroy).pack(pady=(0, 22))
+        win.bind("<Escape>", lambda e: win.destroy())
         win.update_idletasks()
-        x = self.root.winfo_x() + (self.root.winfo_width()  - 460) // 2
-        y = self.root.winfo_y() + (self.root.winfo_height() - 250) // 2
-        win.geometry(f"+{x}+{y}")
-
-        tk.Label(win, text=f"Generador de COAs  v{APP_VERSION}",
-            bg="#D4E6F1", fg="#154360",
-            font=("Segoe UI", 16, "bold")).pack(pady=(28, 8))
-        sep = tk.Frame(win, bg="#85C1E9", height=2)
-        sep.pack(fill=tk.X, padx=40, pady=(0, 18))
-        tk.Label(win,
-            text="Desarrollado por José Pablo Ibarra\nAnalista de Aseguramiento de Calidad e Inocuidad.",
-            bg="#D4E6F1", fg="#21618C",
-            font=("Segoe UI", 10, "bold"), justify="center").pack(pady=(0, 10))
-        tk.Label(win,
-            text="Herramienta interna para generación de COAs\ny registro operativo.",
-            bg="#D4E6F1", fg="#154360",
-            font=("Segoe UI", 9), justify="center").pack(pady=(0, 18))
-        ttk.Button(win, text="Cerrar", command=win.destroy).pack(pady=12)
+        x = self.root.winfo_x() + (self.root.winfo_width() - win.winfo_reqwidth()) // 2
+        y = self.root.winfo_y() + (self.root.winfo_height() - win.winfo_reqheight()) // 2
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
 
     def _apply_arrow_nav_main(self):
         """Registra navegación con flechas y auto-selección de texto en campos editables."""
@@ -454,7 +324,7 @@ class COAGeneratorApp:
 
         vsb = ttk.Scrollbar(outer, orient="vertical")
         self._gen_canvas = tk.Canvas(outer, yscrollcommand=vsb.set,
-                                     highlightthickness=0, bg="#D4E6F1", # Fondo celeste Frutiger Aero
+                                     highlightthickness=0,
                                      bd=0)
         vsb.config(command=self._gen_canvas.yview)
         vsb.pack(side=tk.RIGHT, fill=tk.Y)
@@ -506,7 +376,7 @@ class COAGeneratorApp:
         self.view_pdf_button.pack(side=tk.LEFT, padx=(0,10))
         
         self.pdf_label = ttk.Label(row1, textvariable=self.pdf_path,
-                   foreground="#21618C", font=("Segoe UI", 9, "italic"))
+                   style="Info.TLabel", font=("Segoe UI", 9, "italic"))
         self.pdf_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
         
         btn_clear = self._crear_boton_icono(row1, "Nueva carga", "clear.png", self.reset_all, style="Small.TButton", size=(16,16), emoji="✖")
@@ -523,8 +393,8 @@ class COAGeneratorApp:
         self.process_button.pack(side=tk.LEFT, padx=(0,12))
         
         self.summary_text = tk.Text(s2, height=4, state=tk.DISABLED,
-                   background="#EAF2F8", relief=tk.SUNKEN, borderwidth=2,
-                   font=("Consolas", 9), fg="#154360",
+                   relief=tk.FLAT,
+                   font=("Consolas", 9),
                    padx=8, pady=6, wrap=tk.NONE)
         self.summary_text.pack(fill=tk.X, pady=(8,0))
 
@@ -556,7 +426,7 @@ class COAGeneratorApp:
             col = (i % 3) * 2
             row = i // 3
             ttk.Label(grid25, text=lbl, anchor="e",
-                      font=("Segoe UI", 9), foreground="#21618C").grid(
+                      font=("Segoe UI", 9), style="Info.TLabel").grid(
                 row=row, column=col, sticky=tk.E, padx=(8,4), pady=4)
             e = ttk.Entry(grid25, textvariable=var, width=22)
             e.grid(row=row, column=col+1, sticky=tk.EW, padx=(0,10), pady=4)
@@ -567,7 +437,7 @@ class COAGeneratorApp:
         pal_row = ttk.Frame(self.s25)
         pal_row.pack(anchor=tk.W, padx=6, pady=(0,6))
         ttk.Label(pal_row, text="Tipo de carga:",
-                  foreground="#21618C").pack(side=tk.LEFT, padx=(0,6))
+                  style="Info.TLabel").pack(side=tk.LEFT, padx=(0,6))
         ttk.Combobox(pal_row, textvariable=self.edit_palletized,
                      values=["pallet", "floor", "slipsheet"],
                      state="readonly", width=14).pack(side=tk.LEFT)
@@ -600,7 +470,7 @@ class COAGeneratorApp:
         btn_out.pack(side=tk.LEFT, padx=(0,10))
         
         ttk.Label(row4, textvariable=self.output_folder,
-                  foreground="#21618C",
+                  style="Info.TLabel",
                   font=("Segoe UI", 9, "italic")).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # ── Paso 5 ──────────────────────────────────────────────────────
@@ -614,7 +484,7 @@ class COAGeneratorApp:
         self.micro_button.pack(side=tk.LEFT, padx=(0,12))
         
         self.micro_status_label = ttk.Label(row5, text="Sin resultados ingresados.",
-                   foreground="#21618C", font=("Segoe UI", 9, "italic"))
+                   style="Info.TLabel", font=("Segoe UI", 9, "italic"))
         self.micro_status_label.pack(side=tk.LEFT)
 
         # ── Paso 6 ──────────────────────────────────────────────────────
@@ -631,9 +501,7 @@ class COAGeneratorApp:
         self.open_folder_button = self._crear_boton_icono(row6a, "Abrir Carpeta", "folder_open.png", self.open_output_folder, emoji="📂")
         
         # NUEVA: Barra de Progreso Verde (Frutiger Aero Style)
-        style = ttk.Style()
-        style.configure("Green.Horizontal.TProgressbar", background="#2ECC71", troughcolor="#EAF2F8")
-        self.progress_bar = ttk.Progressbar(s6, orient="horizontal", mode="determinate", style="Green.Horizontal.TProgressbar")
+        self.progress_bar = ttk.Progressbar(s6, orient="horizontal", mode="determinate")
         self.progress_bar.pack(fill=tk.X, pady=(8,4), padx=6)
 
         row6b = ttk.Frame(s6)
@@ -720,7 +588,7 @@ class COAGeneratorApp:
         outer.pack(fill=tk.BOTH, expand=True, padx=20, pady=16)
         ttk.Label(outer, text="Rutas por defecto",
                   font=("Segoe UI", 11, "bold"),
-                  foreground="#255F96").pack(anchor=tk.W, pady=(0,12))
+                  style="Info.TLabel").pack(anchor=tk.W, pady=(0,12))
         self.cfg_pdf_folder      = tk.StringVar(value=config.get("pdf_folder", ""))
         self.cfg_template_folder = tk.StringVar(value=config.get("template_folder", ""))
         self.cfg_output_folder   = tk.StringVar(value=config.get("output_folder", ""))
@@ -733,7 +601,7 @@ class COAGeneratorApp:
         frame.pack(fill=tk.X)
         frame.columnconfigure(1, weight=1)
         for i, (lbl, var) in enumerate(rutas):
-            ttk.Label(frame, text=lbl, foreground="#2A4A6B",
+            ttk.Label(frame, text=lbl, style="Info.TLabel",
                       font=("Segoe UI", 9)).grid(
                 row=i, column=0, sticky=tk.W, pady=6, padx=(0,10))
             ttk.Entry(frame, textvariable=var).grid(
@@ -745,19 +613,19 @@ class COAGeneratorApp:
         fmt_f = ttk.Frame(outer)
         fmt_f.pack(fill=tk.X)
         ttk.Label(fmt_f, text="Formatos Microbiologicos:",
-                  font=("Segoe UI", 9, "bold"), foreground="#2A4A6B").grid(
+                  font=("Segoe UI", 9, "bold"), style="Info.TLabel").grid(
             row=0, column=0, sticky=tk.W, pady=5)
         ttk.Button(fmt_f, text="Editar Formatos Microbiologicos",
                    command=lambda: MicroFormatEditor(self.root)).grid(
             row=0, column=1, sticky=tk.W, padx=10)
         ttk.Label(fmt_f, text="Formatos de Calidad (Defectos):",
-                  font=("Segoe UI", 9, "bold"), foreground="#2A4A6B").grid(
+                  font=("Segoe UI", 9, "bold"), style="Info.TLabel").grid(
             row=1, column=0, sticky=tk.W, pady=5)
         ttk.Button(fmt_f, text="Editar Formatos de Calidad",
                    command=lambda: QualityFormatEditor(self.root)).grid(
             row=1, column=1, sticky=tk.W, padx=10)
         ttk.Label(fmt_f, text="Plantillas aprendidas:",
-                  font=("Segoe UI", 9, "bold"), foreground="#2A4A6B").grid(
+                  font=("Segoe UI", 9, "bold"), style="Info.TLabel").grid(
             row=2, column=0, sticky=tk.W, pady=5)
         ttk.Button(fmt_f, text="Ver / Olvidar aprendizajes",
                    command=self._open_learned_templates).grid(
@@ -769,7 +637,7 @@ class COAGeneratorApp:
         db_f = ttk.Frame(outer)
         db_f.pack(fill=tk.X, pady=(0, 10))
         ttk.Label(db_f, text="Base de Datos:",
-                  font=("Segoe UI", 9, "bold"), foreground="#21618C").grid(
+                  font=("Segoe UI", 9, "bold"), style="Info.TLabel").grid(
             row=0, column=0, sticky=tk.W, pady=5)
             
         btn_importar = self._crear_boton_icono(db_f, "Importar / Restaurar Historial Micro", "folder2.png", self._importar_historial_micro, emoji="📥")
@@ -788,7 +656,7 @@ class COAGeneratorApp:
         ttk.Button(bot_row, text="Guardar Configuracion",
                    command=self.save_configuration,
                    style="Accent.TButton").pack(side=tk.LEFT, padx=(0,10))
-        self.config_status_label = ttk.Label(bot_row, text="", foreground="#1E7C42",
+        self.config_status_label = ttk.Label(bot_row, text="", style="Ok.TLabel",
                                              font=("Segoe UI", 9, "bold"))
         self.config_status_label.pack(side=tk.LEFT)
     # Selector y Botón de Tema Visual
@@ -798,9 +666,8 @@ class COAGeneratorApp:
         
         ttk.Label(row_theme, text="Paleta de Colores:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 10))
         
-        self.tema_var = tk.StringVar(value=config.get("tema_visual", "Frutiger Aero"))
         combo_tema = ttk.Combobox(row_theme, textvariable=self.tema_var,
-                                  values=list(TEMAS.keys()), state="readonly", width=22)
+                                  values=list(Z.TEMAS), state="readonly", width=22)
         combo_tema.pack(side=tk.LEFT, padx=(0, 10))
         
         # Botón 1: Vista previa rápida
@@ -821,9 +688,9 @@ class COAGeneratorApp:
             lf.columnconfigure(0, weight=1)
             lf.columnconfigure(1, weight=1)
             ttk.Label(lf, text="Palabra clave", font=("Segoe UI", 8, "bold"),
-                      foreground="#255F96").grid(row=0, column=0, sticky=tk.W, padx=4, pady=2)
+                      style="Info.TLabel").grid(row=0, column=0, sticky=tk.W, padx=4, pady=2)
             ttk.Label(lf, text="Formato micro", font=("Segoe UI", 8, "bold"),
-                      foreground="#255F96").grid(row=0, column=1, sticky=tk.W, padx=4, pady=2)
+                      style="Info.TLabel").grid(row=0, column=1, sticky=tk.W, padx=4, pady=2)
             rows_f = ttk.Frame(lf)
             rows_f.grid(row=1, column=0, columnspan=3, sticky="ew")
             rows_f.columnconfigure(0, weight=1)
@@ -877,9 +744,9 @@ class COAGeneratorApp:
         lf = ttk.LabelFrame(outer, text="  Alias de clientes (unifican historiales y plantillas aprendidas)", padding=(10, 8))
         lf.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(10, 0))
         ttk.Label(lf, text="Nombre en el PL (o inicio del nombre)", font=("Segoe UI", 8, "bold"),
-                  foreground="#255F96").grid(row=0, column=0, sticky=tk.W, padx=4)
+                  style="Info.TLabel").grid(row=0, column=0, sticky=tk.W, padx=4)
         ttk.Label(lf, text="Cliente canónico", font=("Segoe UI", 8, "bold"),
-                  foreground="#255F96").grid(row=0, column=1, sticky=tk.W, padx=4)
+                  style="Info.TLabel").grid(row=0, column=1, sticky=tk.W, padx=4)
         rows_f = ttk.Frame(lf)
         rows_f.grid(row=1, column=0, columnspan=3, sticky="ew")
         filas = []
@@ -921,7 +788,7 @@ class COAGeneratorApp:
         btn_row = ttk.Frame(outer)
         btn_row.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(btn_row, text="Ultimos errores registrados:",
-                  font=("Segoe UI", 9, "bold"), foreground="#255F96").pack(side=tk.LEFT)
+                  font=("Segoe UI", 9, "bold"), style="Info.TLabel").pack(side=tk.LEFT)
         ttk.Button(btn_row, text="Actualizar",
                    command=lambda: self._refresh_log(log_text),
                    style="Small.TButton").pack(side=tk.LEFT, padx=8)
@@ -1076,11 +943,10 @@ class COAGeneratorApp:
         top = tk.Toplevel(self.root)
         top.title("Bóveda de Backups Automáticos")
         top.transient(self.root)
-        top.geometry("650x300")
-        top.configure(bg="#D4E6F1")
+        top.geometry(f"{Z.px(650)}x{Z.px(300)}")
         top.grab_set()
         
-        ttk.Label(top, text="Selecciona la copia de seguridad que deseas restaurar:", font=("Segoe UI", 9, "bold"), background="#D4E6F1", foreground="#154360").pack(pady=10, padx=10, anchor="w")
+        ttk.Label(top, text="Selecciona la copia de seguridad que deseas restaurar:", font=("Segoe UI", 9, "bold")).pack(pady=10, padx=10, anchor="w")
         
         frame_lista = ttk.Frame(top)
         frame_lista.pack(fill=tk.BOTH, expand=True, padx=10)
@@ -1088,7 +954,7 @@ class COAGeneratorApp:
         scrollbar = ttk.Scrollbar(frame_lista)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         
-        lista = tk.Listbox(frame_lista, yscrollcommand=scrollbar.set, font=("Consolas", 9), selectbackground="#3498DB")
+        lista = tk.Listbox(frame_lista, yscrollcommand=scrollbar.set, font=("Consolas", 9))
         lista.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.config(command=lista.yview)
         
@@ -1262,7 +1128,7 @@ class COAGeneratorApp:
 
             # Brix/pH Dinámico
             if not cam_brix_labels:
-                ttk.Label(brix_frame, text="Asigna una plantilla en el Paso 3 para leer Brix/pH", foreground="#21618C").pack(side=tk.LEFT)
+                ttk.Label(brix_frame, text="Asigna una plantilla en el Paso 3 para leer Brix/pH", style="Info.TLabel").pack(side=tk.LEFT)
             else:
                 brix_ph_cam = {}
                 for label_orig, _ in cam_brix_labels:
@@ -1274,14 +1140,14 @@ class COAGeneratorApp:
 
             # Matriz de Defectos
             if not cam_params:
-                ttk.Label(parent_frame, text="Asigna una plantilla en el Paso 3 para leer los defectos.", foreground="#21618C").pack(pady=4)
+                ttk.Label(parent_frame, text="Asigna una plantilla en el Paso 3 para leer los defectos.", style="Info.TLabel").pack(pady=4)
             else:
-                ttk.Label(parent_frame, text="Resultados de Defectos (Auto-leídos):", font=("Helvetica", 8, "bold")).pack(anchor=tk.W, pady=(4,2))
+                ttk.Label(parent_frame, text="Resultados de Defectos (Auto-leídos):", font=("Segoe UI", 8, "bold")).pack(anchor=tk.W, pady=(4,2))
                 cam_frame = ttk.Frame(parent_frame)
                 cam_frame.pack(fill=tk.X)
-                ttk.Label(cam_frame, text="Parámetro", width=22, font=("Helvetica", 8, "bold")).grid(row=0, column=0, padx=2, sticky="w")
+                ttk.Label(cam_frame, text="Parámetro", width=22, font=("Segoe UI", 8, "bold")).grid(row=0, column=0, padx=2, sticky="w")
                 for ci, fruta in enumerate(cam_frutas):
-                    ttk.Label(cam_frame, text=fruta, width=12, font=("Helvetica", 8, "bold")).grid(row=0, column=ci+1, padx=2)
+                    ttk.Label(cam_frame, text=fruta, width=12, font=("Segoe UI", 8, "bold")).grid(row=0, column=ci+1, padx=2)
                 cam_matrix = {}
                 for ri, param in enumerate(cam_params):
                     ttk.Label(cam_frame, text=param, width=22, anchor="w").grid(row=ri+1, column=0, padx=2, pady=1, sticky="w")
@@ -1297,12 +1163,12 @@ class COAGeneratorApp:
                             def _check(*_):
                                 val_txt = sv.get().strip()
                                 if ln is None or lt2.lower() in ("none", "n/a", "na", ""):
-                                    e.configure(foreground="black"); return
+                                    e.configure(foreground=Z.color("campo_fg")); return
                                 import re
                                 m = re.search(r"(\d+\.?\d*)", val_txt)
-                                if not m: e.configure(foreground="black"); return
-                                try: e.configure(foreground="red" if float(m.group(1)) > ln else "black")
-                                except: e.configure(foreground="black")
+                                if not m: e.configure(foreground=Z.color("campo_fg")); return
+                                try: e.configure(foreground=Z.color("mal") if float(m.group(1)) > ln else Z.color("campo_fg"))
+                                except: e.configure(foreground=Z.color("campo_fg"))
                             sv.trace_add("write", _check)
                             _check()
                         _make_validator(entry, v, lim_num, lim_txt)
@@ -1323,10 +1189,10 @@ class COAGeneratorApp:
 
             header = ttk.Frame(parent_frame)
             header.pack(fill=tk.X, padx=4)
-            ttk.Label(header, text="Parámetro", width=30, anchor="w", font=("Helvetica", 8, "bold")).pack(side=tk.LEFT)
+            ttk.Label(header, text="Parámetro", width=30, anchor="w", font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
             if ncols == 3:
-                ttk.Label(header, text="Limit", width=12, anchor="center", font=("Helvetica", 8, "bold")).pack(side=tk.LEFT, padx=(0,4))
-            ttk.Label(header, text="Results", width=10, anchor="center", font=("Helvetica", 8, "bold")).pack(side=tk.LEFT)
+                ttk.Label(header, text="Limit", width=12, anchor="center", font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0,4))
+            ttk.Label(header, text="Results", width=10, anchor="center", font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
             ttk.Separator(parent_frame, orient="horizontal").pack(fill=tk.X, padx=4, pady=2)
 
             for param in params:
@@ -1335,7 +1201,7 @@ class COAGeneratorApp:
                 row.pack(fill=tk.X, padx=4, pady=1)
                 ttk.Label(row, text=nombre, width=30, anchor="w").pack(side=tk.LEFT)
                 if ncols == 3:
-                    ttk.Label(row, text=param.get("limit", ""), width=12, anchor="center", foreground="#21618C").pack(side=tk.LEFT, padx=(0,4))
+                    ttk.Label(row, text=param.get("limit", ""), width=12, anchor="center", style="Info.TLabel").pack(side=tk.LEFT, padx=(0,4))
                 var = tk.StringVar(value=param.get("defecto", ""))
                 ttk.Entry(row, textvariable=var, width=10).pack(side=tk.LEFT)
                 self.quality_vars[producto][nombre] = var
@@ -1391,7 +1257,7 @@ class COAGeneratorApp:
         """Ver y olvidar las plantillas aprendidas (Cliente + Producto -> Plantilla)."""
         win = tk.Toplevel(self.root)
         win.title("Plantillas aprendidas")
-        win.geometry("760x360")
+        win.geometry(f"{Z.px(760)}x{Z.px(360)}")
         win.transient(self.root)
         lb = tk.Listbox(win, font=("Consolas", 9))
         lb.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
@@ -1781,9 +1647,9 @@ class COAGeneratorApp:
             label = getattr(self._quality_frames.get(prod), "_hist_label", None)
             if exacto:
                 self._aplicar_calidad(prod, exacto)
-                msg, color = f"✔ Precargado del historial ({exacto.get('fecha', '')})", "green"
+                msg, color = f"✔ Precargado del historial ({exacto.get('fecha', '')})", Z.color("ok")
             elif parciales:
-                msg, color = f"ℹ {len(parciales)} registro(s) con lotes en común — revisa 🔍 Historial", "#B9770E"
+                msg, color = f"ℹ {len(parciales)} registro(s) con lotes en común — revisa 🔍 Historial", Z.color("aviso")
             else:
                 continue
             if label is not None:
@@ -1864,7 +1730,7 @@ class COAGeneratorApp:
         self.generate_button['state'] = tk.DISABLED
         self.micro_button['state']    = tk.DISABLED
         self.micro_status_label['text'] = "Sin resultados ingresados."
-        self.micro_status_label['foreground'] = "#2A4A6B"
+        self.micro_status_label['foreground'] = Z.color("info")
 
     # ── SESION ─────────────────────────────────────────────────────
     def save_session(self):
@@ -2082,8 +1948,7 @@ class COAGeneratorApp:
             frame.configure(text=base + "  \u2714")
             try:
                 # Usa el color de éxito y el fondo completado del tema actual
-                style.configure(f"Done{step}.TLabelframe.Label", background=t["done_bg"], foreground=t["success"], font=("Segoe UI", 9, "bold"))
-                style.configure(f"Done{step}.TLabelframe", background=t["done_bg"], bordercolor=t["success"])
+                style.configure(f"Done{step}.TLabelframe.Label", foreground=t["ok"])
                 frame.configure(style=f"Done{step}.TLabelframe")
             except Exception:
                 pass
@@ -2170,7 +2035,7 @@ class COAGeneratorApp:
                 for v in l.values() if v
             )
             self.micro_status_label['text']       = f"✔ {total} resultado(s) ingresado(s)."
-            self.micro_status_label['foreground'] = "green"
+            self.micro_status_label['foreground'] = Z.color("ok")
             self._set_step_done(5, True)
 
     def _validar_antes_generar(self):
@@ -2599,6 +2464,7 @@ def aplicar_menu_click_derecho(root):
 
 
 if __name__ == "__main__":
+    Z.nitidez()
     root = tk.Tk()
     root.title("Generador de COA - Control de Calidad")
     
