@@ -16,6 +16,8 @@ LETRA = "Segoe UI"
 TEMAS = {
     # Cielo, vidrio y pasto: el único con brillo ("aero") y franja de paisaje arriba
     "Frutiger Aero":     {"bg": "#CDEFFB", "bg2": "#F2FCFF", "accent": "#0A9FE0", "fg": "#0B4560", "entry_bg": "#FFFFFF", "entry_fg": "#0B3F5C", "success": "#2F8F12", "done_bg": "#D8F5C4", "btn_txt": "white", "status": "#2A7A16", "work": "#2A7A16", "aero": True},
+    # El de las versiones 1 a 3: mismos colores y botones en relieve
+    "Original":          {"bg": "#D4E6F1", "bg2": "#EAF2F8", "accent": "#3498DB", "fg": "#154360", "entry_bg": "#FFFFFF", "entry_fg": "#154360", "success": "#1E7C42", "done_bg": "#C8DFF0", "btn_txt": "white", "status": "#255F96", "work": "#1A4F7A", "clasico": True},
     "Naranja Atardecer": {"bg": "#FDF2E9", "bg2": "#FEF9E7", "accent": "#E67E22", "fg": "#6E2C00", "entry_bg": "#FFFFFF", "entry_fg": "#6E2C00", "success": "#D35400", "done_bg": "#FDEBD0", "btn_txt": "white", "status": "#BA4A00", "work": "#873600"},
     "Modo Oscuro Pro":   {"bg": "#121212", "bg2": "#1E1E1E", "accent": "#BB86FC", "fg": "#E0E0E0", "entry_bg": "#2C2C2C", "entry_fg": "#FFFFFF", "success": "#03DAC6", "done_bg": "#272727", "btn_txt": "black", "status": "#000000", "work": "#121212"},
     "Cyberpunk":         {"bg": "#0B0C10", "bg2": "#1F2833", "accent": "#66FCF1", "fg": "#C5C6C7", "entry_bg": "#121212", "entry_fg": "#66FCF1", "success": "#45A29E", "done_bg": "#1A1A1D", "btn_txt": "black", "status": "#0B0C10", "work": "#000000"},
@@ -67,7 +69,7 @@ def paleta(nombre):
     """Colores completos de un tema, derivados de su paleta de siempre."""
     t = TEMAS.get(nombre) or TEMAS[POR_DEFECTO]
     osc = _luz(t["bg"]) < .2
-    bg = t["bg"] if osc else mezcla(t["bg"], "#FFFFFF", .35)
+    bg = t["bg"] if osc or t.get("clasico") else mezcla(t["bg"], "#FFFFFF", .35)
     campo = t["entry_bg"] if osc else "#FFFFFF"
     alt = mezcla(campo, t["accent"], .06)
     extremo = "#FFFFFF" if osc else "#000000"
@@ -77,7 +79,7 @@ def paleta(nombre):
     else:
         ac, ac_txt = _legible(t["accent"], ["#FFFFFF"], "#000000"), "#FFFFFF"
     c = {
-        "aero": bool(t.get("aero")), "oscuro": osc, "bg": bg, "fg": _legible(t["fg"], fondos, extremo, 7), "campo": campo, "alt": alt,
+        "aero": bool(t.get("aero")), "clasico": bool(t.get("clasico")), "oscuro": osc, "bg": bg, "fg": _legible(t["fg"], fondos, extremo, 7), "campo": campo, "alt": alt,
         "campo_fg": _legible(t["entry_fg"], [campo, alt], extremo, 7),
         "boton": mezcla(t["bg2"], "#FFFFFF", .05 if osc else .6), "borde": mezcla(bg, t["fg"], .30 if osc else .24),
         "linea": mezcla(bg, t["fg"], .16), "accent": ac, "accent_txt": ac_txt,
@@ -270,6 +272,50 @@ def _botones_planos(st, c, juego):
     st.layout("Success.TButton", juego("S.fondo", ok, c["ok"], mezcla(ok, c["ok"], .15), c["ok"], mezcla(ok, c["ok"], .3)))
 
 
+def _crear_clasico(root, st, clave, c):
+    """El aspecto original del programa: relieve en botones, pestañas y cuadros."""
+    st.theme_create(clave, parent="clam")
+    st.theme_use(clave)
+    f, fn = (LETRA, 9), (LETRA, 9, "bold")
+    panel, celeste = "#EAF2F8", "#3498DB"
+    st.configure(".", background=c["bg"], foreground=c["fg"], font=f, borderwidth=0, troughcolor=panel,
+                 selectbackground=c["accent"], selectforeground="white", insertcolor=c["fg"])
+    st.configure("TNotebook", background=c["bg"])
+    st.configure("TNotebook.Tab", background=panel, foreground=c["fg"], font=f, padding=(px(12), px(4)), relief="raised",
+                 borderwidth=2)
+    st.map("TNotebook.Tab", background=[("selected", c["bg"])], foreground=[("selected", c["info"])],
+           font=[("selected", fn)], padding=[("selected", (px(16), px(7)))])
+    st.configure("TLabelframe", background=c["bg"], relief="ridge", borderwidth=3, bordercolor=celeste)
+    st.configure("TLabelframe.Label", background=c["bg"], foreground=c["fg"], font=fn)
+    for n, pad in (("TButton", (8, 4)), ("Menu.TMenubutton", (8, 4)), ("Small.TButton", (6, 3)), ("Success.TButton", (8, 4))):
+        st.configure(n, background=panel, foreground=c["fg"], font=(LETRA, 8) if n[0:2] == "Sm" else fn, width=0,
+                     padding=tuple(map(px, pad)), relief="raised", borderwidth=3 if n != "Small.TButton" else 2, anchor="center")
+        st.map(n, background=[("disabled", c["bg"]), ("active", "#85C1E9")], relief=[("pressed", "sunken")],
+               foreground=[("disabled", mezcla(c["nota"], c["bg"], .45))])
+    st.configure("Success.TButton", background="#2ECC71", foreground="#0B3D1E")
+    st.configure("Accent.TButton", background=c["accent"], foreground="white", font=(LETRA, 10, "bold"), relief="raised",
+                 padding=(px(14), px(6)), borderwidth=4, width=0, anchor="center")
+    st.map("Accent.TButton", background=[("disabled", "#AED6F6"), ("active", c["accent2"])], relief=[("pressed", "sunken")])
+    for n in ("TEntry", "TCombobox"):
+        st.configure(n, fieldbackground="white", foreground=c["campo_fg"], padding=(px(6), px(4)), relief="sunken",
+                     borderwidth=2, background=panel, arrowcolor=c["fg"], arrowsize=px(13))
+        st.map(n, fieldbackground=[("disabled", c["bg"]), ("readonly", "white"), ("focus", "#E8F8F5")])
+    st.configure("TCombobox", selectbackground="white", selectforeground=c["campo_fg"])
+    for n in ("TCheckbutton", "TRadiobutton"):
+        st.configure(n, background=c["bg"], foreground=c["fg"], indicatorsize=px(12), padding=px(2))
+        st.map(n, background=[("active", c["bg"])])
+    st.configure("Treeview", background="white", fieldbackground="white", foreground=c["campo_fg"], rowheight=px(22))
+    st.map("Treeview", background=[("selected", c["accent"])], foreground=[("selected", "white")])
+    st.configure("Treeview.Heading", background=panel, foreground=c["fg"], font=fn, relief="raised", borderwidth=2)
+    st.map("Treeview.Heading", background=[("active", "#AED6F6")])
+    st.configure("TScrollbar", background="#AED6F6", troughcolor=panel, arrowcolor=c["fg"], borderwidth=2, relief="raised",
+                 arrowsize=px(14))
+    st.configure("TSeparator", background="#85C1E9")
+    st.configure("TProgressbar", background="#2ECC71", troughcolor=panel)
+    for n, k in (("Nota", "nota"), ("Info", "info"), ("Aviso", "aviso"), ("Ok", "ok"), ("Mal", "mal")):
+        st.configure(f"{n}.TLabel", foreground=c[k])
+
+
 def _crear(root, st, clave, c):
     """Crea el tema ttk de una paleta (una sola vez)."""
     img = root.__dict__.setdefault("_coa_imgs", [])
@@ -418,7 +464,7 @@ def aplicar(root, nombre):
     st = ttk.Style(root)
     clave = "coa-" + str(list(TEMAS).index(nombre))
     if clave not in st.theme_names():
-        _crear(root, st, clave, C)
+        (_crear_clasico if C["clasico"] else _crear)(root, st, clave, C)
     if not _listos:
         root.bind_class("Toplevel", "<Map>", lambda e: _barra_titulo(e.widget), add="+")
         root.bind_class("Treeview", "<<Rayas>>", lambda e: rayas(e.widget))
