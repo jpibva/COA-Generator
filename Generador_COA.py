@@ -2620,8 +2620,22 @@ if __name__ == "__main__":
                 "Generación en curso", "Todavía se están generando COAs.\n\n¿Cerrar de todas formas?"):
             return
         app.save_session()
+        tab = getattr(app, "tab_coa3", None)
+        if tab is not None and getattr(tab, "_job_guardar", None):
+            tab._guardar_ahora()                      # lo último digitado, si aún no se guardaba
         root.destroy()
     root.protocol("WM_DELETE_WINDOW", _cerrar)
+
+    def _error_inesperado(tipo, valor, tb):
+        """En el exe un error en un botón no se veía en ninguna parte: ahora se anota y se avisa."""
+        import traceback
+        logging.error("".join(traceback.format_exception(tipo, valor, tb)))
+        try:
+            messagebox.showerror("Error inesperado", f"{tipo.__name__}: {valor}\n\nTu trabajo sigue guardado como "
+                                 "borrador. El detalle quedó en error_log.txt.")
+        except tk.TclError:
+            pass
+    root.report_callback_exception = _error_inesperado
     session = app.load_session()
     if session:
         root.after(400, lambda: app.restore_session(session))

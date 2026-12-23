@@ -193,3 +193,39 @@ def test_calculadora_de_valores():
     assert V.con_etiquetas([("5%", "immature"), ("1%", "")]) == "5% (immature); 1%"
     assert "sin etiqueta" in V.analizar("Color variation", "5% 0%")[1][0]
     assert V.analizar("Damage (mechanical / sun)", "2%; 1%")[0] == "2% (mechanical); 1% (sun)"
+
+
+FMT = {"tipo": "simple", "parametros": [{"clave": "TPC", "nombre": "TPC", "ingresar": True},
+                                        {"clave": "Salm", "nombre": "Salmonella", "defecto": "Negative"}]}
+
+
+def test_micro_completa_no_cuenta_valores_por_defecto():
+    import coa3_registro as R
+    assert R.faltan_micro(FMT, {"TPC": "", "Salm": "Negative"}) == ["TPC"]
+    assert R.faltan_micro(FMT, {"TPC": "200"}) == []
+    serie = {"tipo": "n_series", "parametros": [{"clave": "TPC", "nombre": "TPC", "ingresar": True, "n_series": True}]}
+    assert R.faltan_micro(serie, {f"TPC_n{i}": "10" for i in range(1, 4)}) == ["TPC (3 de 5)"]
+    est = {"productos": ["P"], "lotes": {"P": [{"lote": "1"}, {"lote": "2"}]}, "formatos": {"P": "F"},
+           "calidad": {"P": {"orden": [{"parametro": "Stem", "resultado": "0"}, {"parametro": "pH", "resultado": ""}]}},
+           "micro": {"P": {"1": {"TPC": "200"}, "2": {"TPC": "", "Salm": "Negative"}}}}
+    assert R.avance(est, "P", {"F": FMT}) == (1, 2, 1, 2)
+
+
+def test_borrador_con_trabajo_se_respalda_antes_de_pisarlo(tmp_path, monkeypatch):
+    import coa3_registro as R
+    monkeypatch.setattr(R, "DIR_BORRADORES", str(tmp_path))
+    con = {"productos": ["P"], "calidad": {"P": {"orden": [{"parametro": "Stem", "resultado": "0"}]}}, "micro": {}}
+    R.guardar_borrador("e-1", con)
+    R.guardar_borrador("e-1", con)
+    assert R.listar_borradores(anteriores=True) == []
+    R.guardar_borrador("e-1", {"productos": ["P"], "calidad": {}, "micro": {}})
+    (clave, _), = R.listar_borradores(anteriores=True)
+    assert R.leer_borrador(clave)["calidad"] == con["calidad"]
+    assert len(R.listar_borradores()) == 1
+
+
+def test_registro_vigente():
+    import coa3_registro as R
+    f = lambda n, r="": {"N° COA": n, "Reemplaza a": r}
+    filas = [f("A-01"), f("A-01"), f("B-01"), f("B-01-R02", "B-01")]
+    assert R.vigentes(filas) == [filas[1], filas[3]] and R.vigentes(filas)[0] is filas[1]

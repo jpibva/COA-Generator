@@ -105,8 +105,12 @@ def register_arrow_nav(widget_list):
 # ============================================================
 
 class MicrobiologyInputDialog(tk.Toplevel):
-    def __init__(self, parent, productos_lotes, productos_formatos, cliente, micro_history, existing_results=None):
+    _copiado = None     # (valores, descripción): sirve también al abrir la ventana en otro embarque
+
+    def __init__(self, parent, productos_lotes, productos_formatos, cliente, micro_history, existing_results=None,
+                 producto_inicial=None, texto_ok="✔  Confirmar y Generar"):
         super().__init__(parent)
+        self.producto_inicial, self.texto_ok = producto_inicial, texto_ok
         self.title("Resultados Microbiológicos")
         self.geometry("980x680")  # Cambiado a 980px para dar margen a n1...n5
         self.resizable(True, True)
@@ -128,27 +132,36 @@ class MicrobiologyInputDialog(tk.Toplevel):
         self.vars               = {}
         self.formato_vars       = {}
         self.lote_nb_frames     = {}
-        self._clipboard         = {}  # {clave: valor} copiado de un lote
+        self._antes_de_pegar    = None  # (producto, lote, valores) para deshacer el último pegado
+        self._nb_lotes          = {}
 
         self._build_ui()
+        self.bind("<Control-Shift-KeyPress>", self._atajo)
+        self.bind("<Control-Next>", lambda e: self._mover_lote(1))
+        self.bind("<Control-Prior>", lambda e: self._mover_lote(-1))
+        self._inicial = (self.get_results(), self.get_formatos())
         self.protocol("WM_DELETE_WINDOW", self._on_cancel)
 
     def _build_ui(self):
         # Botones fijos abajo
         btn = ttk.Frame(self)
         btn.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=8)
-        ttk.Button(btn, text="✔  Confirmar y Generar", command=self._on_confirm).pack(side=tk.RIGHT, padx=5)
+        ttk.Button(btn, text=self.texto_ok, command=self._on_confirm).pack(side=tk.RIGHT, padx=5)
         ttk.Button(btn, text="✘  Cancelar",            command=self._on_cancel).pack(side=tk.RIGHT)
+        self.lbl_aviso = ttk.Label(btn, foreground="#2A4A6B", font=("Segoe UI", 9, "bold"),
+                                   text=f"Copiado: {self._copiado[1]}" if self._copiado else "")
+        self.lbl_aviso.pack(side=tk.LEFT)
 
         top = ttk.Frame(self)
         top.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10,0))
 
         ttk.Label(top,
-            text="Rojo = obligatorio  ·  Gris = precargado editable  ·  Vacío = sin resultado aún",
+            text="Ctrl+Shift+C copia toda la micro del lote  ·  Ctrl+Shift+V la pega en el lote que estás viendo  ·  "
+                 "Ctrl+Shift+Z deshace\nCtrl+AvPág / RePág cambia de lote  ·  ✔ = lote con todos sus resultados",
             foreground="#2A4A6B", font=("Segoe UI", 8, "italic")
         ).pack(anchor=tk.W, pady=(0, 6))
 
-        nb = ttk.Notebook(top)
+        nb = self._nb = ttk.Notebook(top)
         nb.pack(fill=tk.BOTH, expand=True)
         # Las casillas de otras pestañas no son visibles al abrir: re-registrar al cambiar
         nb.bind("<<NotebookTabChanged>>", lambda e: self._refrescar_nav())
@@ -156,6 +169,8 @@ class MicrobiologyInputDialog(tk.Toplevel):
             tab = ttk.Frame(nb)
             nb.add(tab, text=producto[:30])
             self._build_product_tab(tab, producto, lotes)
+            if producto == self.producto_inicial:
+                nb.select(tab)
 
         # Rueda del mouse — apunta al canvas bajo el cursor
         def _route_mousewheel(e):
@@ -163,12 +178,13 @@ class MicrobiologyInputDialog(tk.Toplevel):
             while w:
                 if isinstance(w, tk.Canvas):
                     w.yview_scroll(int(-1*(e.delta/120)), "units")
-                    return
+                    return "break"
                 try:
                     w = w.master
                 except Exception:
                     break
-        self.bind_all("<MouseWheel>", _route_mousewheel)
+            return "break"
+        self.bind("<MouseWheel>", _route_mousewheel)   # solo en esta ventana: no cambia la rueda en las demás
         self.after(150, self._apply_arrow_nav)
 
     def _build_product_tab(self, parent, producto, lotes):
@@ -203,7 +219,7 @@ class MicrobiologyInputDialog(tk.Toplevel):
         params     = fmt.get("parametros", [])
         tipo       = fmt.get("tipo", "simple")
 
-        nb_lotes = ttk.Notebook(container)
+        nb_lotes = self._nb_lotes[producto] = ttk.Notebook(container)
         nb_lotes.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
         nb_lotes.bind("<<NotebookTabChanged>>", lambda e: self._refrescar_nav())
         self.vars[producto] = {}
@@ -211,22 +227,83 @@ class MicrobiologyInputDialog(tk.Toplevel):
             tab = ttk.Frame(nb_lotes)
             nb_lotes.add(tab, text=f"Lote {lote}")
             self._build_lot_tab(tab, producto, lote, params, tipo)
+            for v in self.vars[producto][lote].values():
+                v.trace_add("write", lambda *a, p=producto, l=lote: self._marcar_lote(p, l))
+            self._marcar_lote(producto, lote)
         self._refrescar_nav()
 
+    def _marcar_lote(self, producto, lote):
+        """✔ en la pestaña del lote cuando no le falta ningún resultado que haya que digitar."""
+        from coa3_registro import faltan_micro
+        fmt = config["micro_formats"].get(self.formato_vars[producto].get(), {})
+        vals = {k: v.get() for k, v in self.vars[producto][lote].items()}
+        listo = vals and not faltan_micro(fmt, vals)
+        i = list(self.productos_lotes[producto]).index(lote)
+        self._nb_lotes[producto].tab(i, text=f"Lote {lote}" + ("  ✔" if listo else ""))
+
+    def _lote_visible(self):
+        """(producto, lote) de las pestañas que se están viendo."""
+        producto = list(self.productos_lotes)[self._nb.index("current")]
+        nb = self._nb_lotes[producto]
+        lotes = list(self.productos_lotes[producto])
+        return (producto, lotes[nb.index("current")]) if lotes else (producto, None)
+
+    def _mover_lote(self, paso):
+        producto, lote = self._lote_visible()
+        nb = self._nb_lotes[producto]
+        if nb.index("end"):
+            nb.select((nb.index("current") + paso) % nb.index("end"))
+        return "break"
+
+    def _atajo(self, e):
+        # por tecla física además de la letra: funciona igual con Bloq Mayús
+        tecla = e.keysym.lower() if e.keysym.lower() in ("c", "v", "z") else {67: "c", 86: "v", 90: "z"}.get(e.keycode)
+        if tecla is None:
+            return None
+        producto, lote = self._lote_visible()
+        if lote is not None:
+            {"c": self._copy_lote, "v": self._paste_lote, "z": lambda *_: self._deshacer_pegado()}[tecla](producto, lote)
+        return "break"
+
     def _copy_lote(self, producto, lote):
-        """Copia los valores del lote actual al clipboard."""
-        self._clipboard = {k: v.get() for k, v in self.vars.get(producto, {}).get(lote, {}).items()}
-        self._clipboard_source = f"Lote {lote}"
+        """Copia todos los resultados del lote."""
+        vals = {k: v.get() for k, v in self.vars.get(producto, {}).get(lote, {}).items() if v.get().strip()}
+        if not vals:
+            self._avisar(f"El lote {lote} no tiene resultados para copiar.", False)
+            return
+        MicrobiologyInputDialog._copiado = (vals, f"lote {lote} · {producto[:28]} ({len(vals)} resultados)")
+        self._avisar(f"Copiado: {self._copiado[1]}")
 
     def _paste_lote(self, producto, lote):
-        """Pega los valores del clipboard en el lote actual."""
-        if not self._clipboard:
-            messagebox.showinfo("Pegar", "No hay valores copiados aún.")
+        """Pega los resultados copiados. Solo toca los parámetros que venían con valor."""
+        if not self._copiado:
+            self._avisar("Todavía no has copiado ningún lote (Ctrl+Shift+C).", False)
             return
+        vals, origen = self._copiado
         lote_vars = self.vars.get(producto, {}).get(lote, {})
-        for k, v in self._clipboard.items():
+        self._antes_de_pegar = (producto, lote, {k: v.get() for k, v in lote_vars.items()})
+        n = 0
+        for k, v in vals.items():
             if k in lote_vars:
                 lote_vars[k].set(v)
+                n += 1
+        faltan = len(vals) - n
+        self._avisar(f"Pegado en lote {lote}: {n} resultados del {origen.split(' (')[0]}" + (
+            f". {faltan} no existen en este formato" if faltan else ""), not faltan)
+
+    def _deshacer_pegado(self):
+        if not self._antes_de_pegar:
+            return
+        producto, lote, vals = self._antes_de_pegar
+        self._antes_de_pegar = None
+        for k, v in vals.items():
+            if k in self.vars[producto].get(lote, {}):
+                self.vars[producto][lote][k].set(v)
+        self._avisar(f"Pegado deshecho en lote {lote}.")
+
+    def _avisar(self, texto, bien=True):
+        self.lbl_aviso.configure(text=texto, foreground="#15803D" if bien else "#B45309")
+
 # -------------------------------------------------------------
     def _buscar_en_historial(self, producto, lote):
         """Abre un explorador de la base de datos con buscador inteligente y columnas ordenables."""
@@ -347,7 +424,8 @@ class MicrobiologyInputDialog(tk.Toplevel):
         hist_key = (self.cliente.lower().strip(), _normalizar_producto(producto), lote)
         hist     = dict(self.micro_history.get(hist_key, {}))
         # Lo ya digitado en esta sesión manda sobre el historial
-        hist.update(self.existing_results.get(producto, {}).get(lote, {}))
+        propio = self.existing_results.get(producto, {}).get(lote, {})
+        hist.update(propio)
 
         # Barra superior con historial y botones copiar/pegar
         top_bar = ttk.Frame(parent)
@@ -355,7 +433,8 @@ class MicrobiologyInputDialog(tk.Toplevel):
 
         if hist:
             ttk.Label(top_bar,
-                text=f"✔ Precargado desde historial (último uso: {hist.get('Fecha', '?')})",
+                text="✔ Ya ingresado en este COA" if any(str(v).strip() for v in propio.values()) else
+                     f"↺ Precargado de un COA anterior de este lote ({hist.get('Fecha', '?')}): revísalo",
                 foreground="green", font=('Helvetica', 9)
             ).pack(side=tk.LEFT)
 
@@ -421,6 +500,7 @@ class MicrobiologyInputDialog(tk.Toplevel):
                         row=row_idx, column=(n-1)*2, padx=(4,1), pady=1, sticky=tk.E)
                     var = tk.StringVar(value=str(hist_val) if hist_val else "")
                     entry = ttk.Entry(sf, textvariable=var, width=10)
+                    entry.bind("<Control-Shift-KeyPress>", self._atajo)
                     entry.grid(row=row_idx, column=(n-1)*2+1, padx=(0,3), pady=1)
                     self.vars[producto][lote][val_key] = var
                 row_idx += 1
@@ -430,6 +510,7 @@ class MicrobiologyInputDialog(tk.Toplevel):
                     row=row_idx, column=0, padx=5, pady=3, sticky=tk.W)
                 var = tk.StringVar(value=str(hist_val) if hist_val else "")
                 entry = ttk.Entry(sf, textvariable=var, width=22)
+                entry.bind("<Control-Shift-KeyPress>", self._atajo)
                 entry.grid(row=row_idx, column=1, padx=5, pady=3)
                 self.vars[producto][lote][clave] = var
                 row_idx += 1
@@ -461,6 +542,9 @@ class MicrobiologyInputDialog(tk.Toplevel):
         self.destroy()
 
     def _on_cancel(self):
+        if (self.get_results(), self.get_formatos()) != self._inicial and not messagebox.askyesno(
+                "Microbiología", "Hay resultados sin guardar.\n\n¿Cerrar y perderlos?", parent=self, default="no"):
+            return
         self.confirmed = False
         self.destroy()
 

@@ -114,6 +114,48 @@ def _atajos_lista(win, entrada, tv, al_elegir=None):
     entrada.focus_set()
 
 
+def _salida_segura(win, leer, que):
+    """Cancelar, Esc o la X preguntan antes de perder lo digitado. leer() devuelve el contenido actual."""
+    inicial = leer()
+
+    def salir():
+        if leer() == inicial or messagebox.askyesno(
+                que, "Hay cambios sin guardar.\n\n¿Cerrar y perderlos?", parent=win, default="no"):
+            win.destroy()
+    win.protocol("WM_DELETE_WINDOW", salir)
+    win.bind("<Escape>", lambda e: salir())
+    return salir
+
+
+def _rueda(win, canvas):
+    """La rueda del mouse mueve la lista en toda la ventana."""
+    def mover(e):
+        if canvas.yview() != (0.0, 1.0):
+            canvas.yview_scroll(int(-e.delta / 120), "units")
+        return "break"
+    win.bind("<MouseWheel>", mover)
+
+
+def calidad_desde_ficha(ficha, resultados):
+    """Calidad con los límites de 'ficha', conservando los resultados ya digitados con el mismo parámetro.
+
+    Devuelve (calidad, [parámetros con resultado que la ficha nueva no tiene]).
+    """
+    editados, orden, mix = ficha.get("limites_editados", {}) or {}, [], False
+    base = [("°Brix", ficha.get("brix", ""), None), ("pH", ficha.get("ph", ""), None)]
+    for d in S.defectos_para_coa(ficha):
+        lim = editados.get(d["parametro"], d["limite"])
+        prom, es_prom = S.promedio_limite(lim)
+        mix = mix or es_prom
+        base.append((d["parametro"], prom, lim))
+    quedan = {k: v for k, v in resultados.items() if str(v or "").strip()}
+    for n, lim, orig in base:
+        orden.append({"parametro": n, "limite": lim, "resultado": quedan.pop(n, ""), "orig": lim if orig is None else orig})
+    dato = {o["parametro"]: {"limite": o["limite"], "resultado": o["resultado"]} for o in orden}
+    return ({"filas": [{k: o[k] for k in ("parametro", "limite", "resultado")} for o in orden[2:]],
+             "brix": dato["°Brix"], "ph": dato["pH"], "nota_mix": mix, "orden": orden}, sorted(quedan))
+
+
 def _carpeta_ficha(f):
     return re.split(r"[\\/]", f.get("archivo", "") or "")[0]
 
@@ -242,6 +284,8 @@ class TabCOANuevo(ttk.Frame):
         sb.pack(side=tk.LEFT, fill=tk.Y, pady=6)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.bind("<Double-1>", self._doble_clic)
+        self.tree.tag_configure("listo", foreground="#15803D")
+        self.tree.tag_configure("falta", foreground="#B45309")
         T.hacer_ordenable(self.tree, self._refrescar)
 
         bot = ttk.Frame(self)
@@ -323,6 +367,14 @@ class TabCOANuevo(ttk.Frame):
         if self._job_guardar:                      # no perder lo último escrito en el embarque anterior
             self.after_cancel(self._job_guardar)
             self._guardar_ahora()
+        self._cargando = True
+        try:
+            self._cargar_pl_datos(path, data)
+        finally:
+            self._cargando = False
+        self._refrescar()
+
+    def _cargar_pl_datos(self, path, data):
         self._limpiar()
         self.pl_path = path
         info = data["general_info"]
@@ -356,11 +408,17 @@ class TabCOANuevo(ttk.Frame):
             self.lbl_estado.configure(text=resumen + (" ✔ Cuadra con el total del PL." if total_pl else ""),
                                       foreground="#15803D" if total_pl else "gray")
         prev = R.leer_borrador(R.clave_borrador(self.vars_emb["embarque"].get(), self.productos))
-        if prev and messagebox.askyesno(
-                "Borrador", f"Hay trabajo guardado de este embarque ({prev.get('guardado', '')}"
-                + (f", ya emitido el {prev['emitido']}" if prev.get("emitido") else "") +
-                ").\n\n¿Recuperar calidad, microbiología, opciones y cambios en lotes?", parent=self):
-            self._cargar_estado(prev, solo_trabajo=True)
+        if prev and (R.tiene_trabajo(prev) or prev.get("opciones") or prev.get("extras")):
+            detalle = "\n".join("• " + self._texto_avance(prev, p) for p in prev.get("productos", [])[:12])
+            if messagebox.askyesno(
+                    "Borrador", f"Hay trabajo guardado de este embarque ({prev.get('guardado', '')}"
+                    + (f", ya emitido el {prev['emitido']}" if prev.get("emitido") else "") + f"):\n\n{detalle}\n\n"
+                    "¿Recuperarlo?\n\nSi eliges No, partes de cero y lo anterior queda en 📂 Borradores → Respaldos.",
+                    parent=self):
+                self._cargar_estado(prev, solo_trabajo=True)
+                self._cargando = True
+        if prev and prev.get("emitido"):
+            self._emitido = prev["emitido"]
         faltan = [p for p in self.productos if not self.store.ficha_de(p)]
         if faltan:
             self.lbl_estado.configure(text=self.lbl_estado.cget("text") +
@@ -433,27 +491,23 @@ class TabCOANuevo(ttk.Frame):
     def _refrescar(self):
         sel = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
+        est = {"calidad": self.calidad, "micro": self.micro, "lotes": self.lotes, "formatos": self.formatos}
         for i, p in enumerate(self.productos):
             f = self.store.ficha_de(p)
             cajas = sum(l["cajas"] for l in self.lotes.get(p, []))
-            cal = "✔" if self.calidad.get(p) else "—"
-            mic = self._avance_micro(p)
+            r, n, lm, nl = R.avance(est, p, config["micro_formats"])
+            cal = "—" if not n else "✔" if r == n else f"{r}/{n}"
+            mic = "—" if not nl or not any(R._con_dato(x) for x in (self.micro.get(p) or {}).values()) else \
+                "✔" if lm == nl else f"{lm}/{nl}"
             fic = (f"{f['codigo']} · {f.get('producto', '')[:30]}" if f else
                    "Sin ficha (manual)" if p in self.sin_ficha else "⚠ elegir ficha")
             self.tree.insert("", tk.END, iid=str(i), values=(p, len(self.lotes.get(p, [])), _miles_es(cajas), fic,
-                                                            self.formatos.get(p, ""), cal, mic))
+                                                            self.formatos.get(p, ""), cal, mic),
+                             tags=("listo" if cal == mic == "✔" and (f or p in self.sin_ficha) else "falta",))
         if sel and self.tree.exists(sel[0]):
             self.tree.selection_set(sel)
         T.reordenar(self.tree)
         self._autoguardar()
-
-    def _avance_micro(self, p):
-        """'✔' si todos los lotes tienen micro, '2/4' si faltan, '—' si no hay nada."""
-        lotes = [str(l["lote"]) for l in self.lotes.get(p, [])]
-        hechos = sum(1 for l in lotes if any(str(v).strip() for v in (self.micro.get(p) or {}).get(l, {}).values()))
-        if not hechos:
-            return "—"
-        return "✔" if hechos >= len(lotes) else f"{hechos}/{len(lotes)}"
 
     def _doble_clic(self, event):
         """Doble clic sobre una celda abre lo de esa columna (lotes, ficha, formato, calidad o micro)."""
@@ -506,6 +560,8 @@ class TabCOANuevo(ttk.Frame):
                 self.formatos = dict(d.get("formatos", {}))
             if solo_trabajo:
                 self._mezclar_lotes(d.get("lotes", {}))
+                self.formatos.update({p: f for p, f in d.get("formatos", {}).items()
+                                      if p in self.productos and f in config["micro_formats"]})
             else:
                 self.lotes.update({p: l for p, l in d.get("lotes", {}).items() if p in self.productos})
             self.calidad = {p: c for p, c in d.get("calidad", {}).items() if p in self.productos}
@@ -518,6 +574,11 @@ class TabCOANuevo(ttk.Frame):
         finally:
             self._cargando = False
         self._refrescar()
+
+    @staticmethod
+    def _texto_avance(estado, p):
+        cal, filas, mic, lotes = R.avance(estado, p, config["micro_formats"])
+        return f"{p[:48]}: calidad {f'{cal}/{filas}' if filas else 'sin datos'}, micro {mic}/{lotes} lotes"
 
     def _mezclar_lotes(self, lotes_borrador):
         """Al recuperar un borrador sobre un PL recién leído, los lotes del PL mandan.
@@ -545,11 +606,26 @@ class TabCOANuevo(ttk.Frame):
         dlg = BorradoresDialog(self)
         self.wait_window(dlg)
         if dlg.clave:
-            d = R.leer_borrador(dlg.clave)
+            self.retomar(dlg.clave)
+
+    def retomar(self, clave):
+        """Abre un borrador guardado."""
+        if clave:
+            d = R.leer_borrador(clave)
             if d:
+                if self._job_guardar:
+                    self.after_cancel(self._job_guardar)
+                    self._guardar_ahora()
                 self._limpiar()
+                hoy = datetime.now().strftime("%d-%m-%Y")
+                # la fecha que se puso sola el día del borrador no sirve para emitir hoy; una escrita a mano sí
+                vieja = d.get("fecha", "")
+                if vieja != hoy and vieja == str(d.get("guardado", ""))[:10] and not d.get("emitido"):
+                    d["fecha"] = hoy
                 self._cargar_estado(d)
-                self.lbl_pl.configure(text=f"Borrador: {d.get('info', {}).get('embarque') or dlg.clave}",
+                self.lbl_estado.configure(text="Fecha de emisión actualizada a hoy." if d["fecha"] != vieja else "",
+                                          foreground="#16324F")
+                self.lbl_pl.configure(text=f"Borrador: {d.get('info', {}).get('embarque') or clave}",
                                       foreground="#16324F")
 
     def abrir_registro(self):
@@ -581,9 +657,20 @@ class TabCOANuevo(ttk.Frame):
         dlg = SelectorFicha(self, self.store, self._cliente(), p, permitir_sin_ficha=True)
         self.wait_window(dlg)
         if dlg.codigo:
+            antes = (self.store.ficha_de(p) or {}).get("codigo")
             self.store.asignar(p, dlg.codigo)
             self.sin_ficha.discard(p)
-            self.calidad.pop(p, None)
+            previos = {o["parametro"]: o.get("resultado") for o in (self.calidad.get(p) or {}).get("orden", [])}
+            if any(str(v or "").strip() for v in previos.values()):
+                if antes != dlg.codigo:
+                    self.calidad[p], perdidos = calidad_desde_ficha(self.store.fichas[dlg.codigo], previos)
+                    messagebox.showinfo(
+                        "Ficha cambiada", f"Los límites ahora son los de {dlg.codigo}. Se conservaron los resultados de los "
+                        "parámetros que tiene la ficha nueva." + (
+                            "\n\nLa ficha nueva no tiene estos, así que su resultado se quitó:\n• " + "\n• ".join(
+                                f"{n}: {previos[n]}" for n in perdidos) if perdidos else ""), parent=self)
+            else:
+                self.calidad.pop(p, None)
             self._refrescar()
         elif dlg.sin_ficha:
             self.store.quitar(S.clave_producto(p))
@@ -605,8 +692,7 @@ class TabCOANuevo(ttk.Frame):
         cb.pack(padx=12, pady=4)
 
         def ok():
-            self.formatos[p] = v.get()
-            self.micro.pop(p, None)
+            self.formatos[p] = v.get()                # los resultados ya digitados se conservan
             win.destroy()
             self._refrescar()
         ttk.Button(win, text="Aceptar", command=ok).pack(pady=10)
@@ -653,7 +739,9 @@ class TabCOANuevo(ttk.Frame):
         for (cli, prod, lote), rec in load_micro_history().items():
             hist.setdefault((canonical_client(cli).lower().strip(), prod, lote), rec)
         dlg = MicrobiologyInputDialog(self.root, prods_lotes, dict(self.formatos), cliente, hist,
-                                      existing_results=self.micro)
+                                      existing_results=self.micro, texto_ok="✔ Aceptar",
+                                      producto_inicial=(self.productos[int(self.tree.selection()[0])]
+                                                        if self.tree.selection() else None))
         self.root.wait_window(dlg)
         if dlg.confirmed:
             self.micro = dlg.get_results()
@@ -706,20 +794,45 @@ class TabCOANuevo(ttk.Frame):
             return
         avisos = []
         for p in self.productos:
-            if not self.calidad.get(p):
-                avisos.append(f"{p[:45]}: sin resultados de calidad")
+            orden = [o for o in (self.calidad.get(p) or {}).get("orden", []) if o.get("parametro")]
+            vacios = [o["parametro"] for o in orden if not str(o.get("resultado") or "").strip()]
+            if len(vacios) == len(orden):
+                avisos.append(f"• {p[:45]}: sin resultados de calidad")
+            elif vacios:
+                avisos.append(f"• {p[:45]}: calidad sin {', '.join(vacios)} (no saldrán en el COA)")
             fmt = config["micro_formats"].get(self.formatos.get(p, ""), {})
+            por_falta = {}
+            exigidos = R.faltan_micro(fmt, {})
             for l in self.lotes[p]:
                 r = self.micro.get(p, {}).get(l["lote"], {})
-                faltan = [x["nombre"] for x in fmt.get("parametros", []) if x.get("ingresar") and not any(
-                    str(v).strip() for k, v in r.items() if k == x["clave"] or k.startswith(x["clave"] + "_n"))]
+                faltan = R.faltan_micro(fmt, r)
+                if faltan and faltan == exigidos and R._con_dato(r):
+                    faltan = ["NINGÚN resultado digitado (los «Negative» y «<10» son los que vienen por defecto)"]
                 if faltan:
-                    avisos.append(f"{p[:30]} lote {l['lote']}: falta {', '.join(faltan)}")
-                    break
+                    por_falta.setdefault(", ".join(faltan), []).append(l["lote"])
+            for faltan, lotes in por_falta.items():
+                avisos.append(f"• {p[:45]}: micro {'con' if faltan.startswith('NING') else 'sin'} {faltan} "
+                              f"en lote {', '.join(lotes)}")
         if avisos and not messagebox.askyesno(
-                "Revisar", "Hay datos incompletos:\n\n" + "\n".join(avisos[:12]) + "\n\n¿Generar de todos modos?",
-                parent=self):
+                "Datos incompletos", "\n".join(avisos[:15]) + (f"\n… y {len(avisos) - 15} más" if len(avisos) > 15 else "")
+                + "\n\n¿Generar de todos modos?", parent=self, default="no", icon="warning"):
             return
+        try:
+            fecha = datetime.strptime(self.var_fecha.get().strip(), "%d-%m-%Y")
+        except ValueError:
+            messagebox.showwarning("Fecha", f"La fecha de emisión '{self.var_fecha.get()}' no es válida.\n"
+                                            "Escríbela como dd-mm-aaaa.", parent=self)
+            return
+        hoy = datetime.now()
+        if fecha.date() != hoy.date():
+            resp = messagebox.askyesnocancel(
+                "Fecha de emisión", f"La fecha de emisión es {fecha:%d-%m-%Y} y hoy es {hoy:%d-%m-%Y}.\n\n"
+                "Sí = usar la fecha de hoy.\nNo = dejar la que está.\nCancelar = no generar.", parent=self)
+            if resp is None:
+                return
+            if resp:
+                fecha = datetime(hoy.year, hoy.month, hoy.day)
+                self.var_fecha.set(f"{fecha:%d-%m-%Y}")
         info = {k: v.get().strip() for k, v in self.vars_emb.items()}
         try:
             destino = self._carpeta_destino(info)
@@ -728,10 +841,6 @@ class TabCOANuevo(ttk.Frame):
             return
         if not destino:
             return
-        try:
-            fecha = datetime.strptime(self.var_fecha.get().strip(), "%d-%m-%Y")
-        except ValueError:
-            fecha = datetime.now()
         hechos, errores, registros = [], [], []
         emb_corto = info["embarque"].replace("E-", "E") or fecha.strftime("M%y%m%d")
         nombres = {p: _limpio(" ".join(x for x in ("COA", info["embarque"], p) if x)) for p in self.productos}
@@ -804,12 +913,10 @@ class TabCOANuevo(ttk.Frame):
             messagebox.showerror("Generar", "Errores:\n" + "\n".join(errores), parent=self)
         if hechos:
             self.lbl_estado.configure(text=f"✔ {len(hechos)} archivo(s) en {destino}", foreground="green")
-            if messagebox.askyesno("Listo", f"Se generaron {len(hechos)} archivo(s) en:\n{destino}\n\n"
-                                            "¿Abrir la carpeta?", parent=self):
-                try:
-                    os.startfile(destino)  # type: ignore[attr-defined]
-                except Exception:
-                    pass
+            dlg = ListoDialog(self, destino, hechos, info.get("embarque", ""))
+            self.wait_window(dlg)
+            if dlg.siguiente:
+                self.retomar(dlg.siguiente)
 
     # ------------------------------------------------------------ ventanas generales
     def abrir_ajustes(self):
@@ -1031,7 +1138,7 @@ class LotesDialog(tk.Toplevel):
         sb.pack(side=tk.LEFT, fill=tk.Y)
         for i, (_, t, w) in enumerate(self.COLS):
             ttk.Label(self.sf, text=t, font=("Helvetica", 8, "bold")).grid(row=0, column=i, padx=3, sticky=tk.W)
-        self.filas = []
+        self.filas, self.entradas = [], []
         for l in lotes:
             self._fila(l["lote"], D._fmt_fecha(l["produccion"]), D._fmt_fecha(l["vencimiento"]),
                        D._miles(l["cajas"]).replace(",", ""), D._miles(l["neto"]).replace(",", "") if l["neto"] else "")
@@ -1042,20 +1149,47 @@ class LotesDialog(tk.Toplevel):
         ttk.Button(bb, text="+ Lote", command=self._fila).pack(side=tk.LEFT)
         ttk.Button(bb, text="📋 Pegar desde Excel", command=self._pegar).pack(side=tk.LEFT, padx=6)
         ttk.Button(bb, text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
-        ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
+        salir = _salida_segura(self, lambda: [self.v_peso.get()] + [t for t in (
+            tuple(v.get() for v in vs) for vs in self.filas) if any(t)], "Lotes")
+        ttk.Button(bb, text="Cancelar", command=salir).pack(side=tk.RIGHT, padx=6)
+        self.lbl_tot = ttk.Label(bb, foreground="#16324F")
+        self.lbl_tot.pack(side=tk.LEFT, padx=10)
+        self.v_peso.trace_add("write", lambda *a: self._totales())
+        self._totales()
+        _rueda(self, canvas)
         _centrar(self, parent, 700, 520)
+        self.after(100, self._nav)
+
+    def _nav(self):
+        register_arrow_nav(self.entradas)
+
+    def _totales(self):
+        if not hasattr(self, "lbl_tot"):
+            return
+        n, cajas, kg, peso = 0, 0, 0, _numero(self.v_peso.get()) or 0
+        for vs in self.filas:
+            if vs[0].get().strip():
+                c = _numero(vs[3].get()) or 0
+                n, cajas, kg = n + 1, cajas + c, kg + (_numero(vs[4].get()) or c * peso)
+        self.lbl_tot.configure(text=f"{n} lote(s) · {_miles_es(cajas)} cajas · {_miles_es(kg)} kg")
 
     def _fila(self, *vals):
         r = len(self.filas) + 1
         vs = []
         for i, (_, _, w) in enumerate(self.COLS):
             v = tk.StringVar(value=vals[i] if i < len(vals) else "")
-            ttk.Entry(self.sf, textvariable=v, width=w).grid(row=r, column=i, padx=3, pady=1, sticky=tk.W)
+            e = ttk.Entry(self.sf, textvariable=v, width=w)
+            e.grid(row=r, column=i, padx=3, pady=1, sticky=tk.W)
+            v.trace_add("write", lambda *a: self._totales())
+            self.entradas.append(e)
             vs.append(v)
         b = ttk.Button(self.sf, text="✕", width=2)
         b.grid(row=r, column=len(self.COLS), padx=2)
         b.configure(command=lambda vs=vs: [v.set("") for v in vs])
         self.filas.append(vs)
+        if hasattr(self, "lbl_tot"):
+            self._totales()
+            self._nav()
 
     def _pegar(self):
         try:
@@ -1099,6 +1233,10 @@ class LotesDialog(tk.Toplevel):
             nc = nc or 0
             out.append({"lote": lote, "cajas": nc, "neto": nn, "bruto": 0, "produccion": fp, "vencimiento": fv,
                         "peso_unidad": peso})
+        vistos = [l["lote"] for l in out]
+        rep = sorted({x for x in vistos if vistos.count(x) > 1})
+        if rep:
+            errores.append("Lote repetido: " + ", ".join(rep) + ". Déjalo en una sola fila con la suma de las cajas.")
         if errores:
             messagebox.showwarning("Lotes", "\n".join(errores[:10]), parent=self)
             return
@@ -1136,7 +1274,8 @@ class BorradoresDialog(tk.Toplevel):
         self.transient(parent)
         self.grab_set()
         self.clave = None
-        self.lista = R.listar_borradores()
+        self.emitidos = R.emitidos_por_embarque()
+        self._leer()
         ttk.Label(self, text="El programa guarda solo cada COA en preparación. Elige uno para retomarlo. "
                              "Clic en un encabezado para ordenar.",
                   foreground="gray").pack(anchor=tk.W, padx=12, pady=(10, 4))
@@ -1144,13 +1283,15 @@ class BorradoresDialog(tk.Toplevel):
         fb.pack(fill=tk.X, padx=12, pady=(0, 6))
         self.q, self.v_est, self.v_cli = tk.StringVar(), tk.StringVar(value="Todos"), tk.StringVar(value="Todos")
         e = _buscador(fb, self.q, self._llenar, 28)
-        _filtro(fb, "Estado:", self.v_est, ["Todos", "Sin emitir", "Emitidos"], self._llenar, 11)
+        _filtro(fb, "Estado:", self.v_est, ["Todos", "Sin emitir", "Completos sin emitir", "Con datos pendientes",
+                                             "Emitidos", "Respaldos"], self._llenar, 21)
         _filtro(fb, "Cliente:", self.v_cli,
                 ["Todos"] + sorted({r["cliente"] for _, r in self.lista if r["cliente"]}, key=S.fold), self._llenar, 26)
         self.lbl_n = ttk.Label(fb, foreground="gray")
         self.lbl_n.pack(side=tk.RIGHT)
         self.tv = _tabla(self, (("g", "Guardado", 135), ("c", "Cliente", 190), ("e", "Embarque", 90),
-                                ("p", "Productos", 330), ("x", "Emitido", 135)), 14, "extended", ("c", "p"), padx=12)
+                                ("p", "Productos", 300), ("k", "Calidad", 150), ("m", "Micro", 60),
+                                ("x", "Emitido", 135)), 16, "extended", ("c", "p"), padx=12)
         T.hacer_ordenable(self.tv, self._llenar, "borradores")
         self._llenar()
         bb = ttk.Frame(self)
@@ -1158,23 +1299,35 @@ class BorradoresDialog(tk.Toplevel):
         ttk.Button(bb, text="🗑 Borrar seleccionados", command=self._borrar).pack(side=tk.LEFT)
         ttk.Button(bb, text="Retomar", command=self._ok).pack(side=tk.RIGHT)
         ttk.Button(bb, text="Cerrar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
-        _centrar(self, parent, 940, 480)
+        self.tv.tag_configure("listo", foreground="#15803D")
+        _centrar(self, parent, 1120, 540)
         _atajos_lista(self, e, self.tv, self._ok)
+
+    def _leer(self):
+        f = config["micro_formats"]
+        self.lista, self.respaldos = R.listar_borradores(f), R.listar_borradores(f, anteriores=True)
+        for _, r in self.lista:                       # si el borrador perdió la marca, la da el registro
+            r["emitido"] = r["emitido"] or self.emitidos.get(r["embarque"].strip(), "")
 
     def _llenar(self):
         self.tv.delete(*self.tv.get_children())
-        for clave, r in self.lista:
-            if self.v_est.get() != "Todos" and bool(r["emitido"]) != (self.v_est.get() == "Emitidos"):
+        est = self.v_est.get()
+        lista = self.respaldos if est == "Respaldos" else self.lista
+        for clave, r in lista:
+            emi, com = bool(r["emitido"]), r["completo"]
+            if not {"Sin emitir": not emi, "Completos sin emitir": com and not emi, "Emitidos": emi,
+                    "Con datos pendientes": not com and not emi}.get(est, True):
                 continue
             if self.v_cli.get() not in ("Todos", r["cliente"]):
                 continue
             if not T.calza(self.q.get(), r["cliente"], r["embarque"], *r["productos"]):
                 continue
-            self.tv.insert("", tk.END, iid=clave, values=(r["guardado"], r["cliente"], r["embarque"],
-                                                          "; ".join(r["productos"])[:120], r["emitido"] or "—"))
+            self.tv.insert("", tk.END, iid=clave, tags=("listo",) if com and not emi else (), values=(
+                r["guardado"], r["cliente"], r["embarque"], "; ".join(r["productos"])[:120], r["calidad"], r["micro"],
+                r["emitido"] or "—"))
         T.reordenar(self.tv)
         n = len(self.tv.get_children())
-        self.lbl_n.configure(text=f"{n} de {len(self.lista)}")
+        self.lbl_n.configure(text=f"{n} de {len(lista)}")
 
     def _borrar(self):
         sel = self.tv.selection()
@@ -1182,7 +1335,7 @@ class BorradoresDialog(tk.Toplevel):
                                                      "Los COA ya emitidos no se tocan.", parent=self):
             for c in sel:
                 R.borrar_borrador(c)
-            self.lista = R.listar_borradores()
+            self._leer()
             self._llenar()
 
     def _ok(self):
@@ -1192,6 +1345,59 @@ class BorradoresDialog(tk.Toplevel):
         elif sel:
             self.clave = sel[0]
             self.destroy()
+
+
+class ListoDialog(tk.Toplevel):
+    """COAs generados: revisar el PDF, abrir la carpeta o seguir con el próximo borrador."""
+
+    def __init__(self, parent, destino, hechos, embarque):
+        super().__init__(parent)
+        self.title("COA generado")
+        self.transient(parent)
+        self.grab_set()
+        self.siguiente = None
+        ttk.Label(self, text=f"✔ {len(hechos)} archivo(s) generados", foreground="#15803D",
+                  font=("Helvetica", 11, "bold")).pack(anchor=tk.W, padx=14, pady=(12, 0))
+        ttk.Label(self, text=destino, foreground="gray", wraplength=560).pack(anchor=tk.W, padx=14, pady=(0, 6))
+        ttk.Label(self, text="Doble clic para abrir. Revisa cada PDF antes de enviarlo.").pack(anchor=tk.W, padx=14)
+        self.hechos = sorted(hechos, key=lambda r: not r.lower().endswith(".pdf"))
+        tv = self.tv = _tabla(self, (("a", "Archivo", 540),), min(10, max(3, len(hechos))), padx=14, pady=6)
+        for i, r in enumerate(self.hechos):
+            tv.insert("", tk.END, iid=str(i), values=(os.path.basename(r),))
+        tv.selection_set("0")
+        tv.bind("<Double-1>", lambda e: self._ver() if T.en_fila(tv, e) else None)
+        tv.bind("<Return>", lambda e: self._ver())
+        bb = ttk.Frame(self)
+        bb.pack(fill=tk.X, padx=14, pady=(0, 12))
+        ttk.Button(bb, text="📄 Abrir", command=self._ver).pack(side=tk.LEFT)
+        ttk.Button(bb, text="📁 Abrir carpeta", command=lambda: _abrir(self, destino, "la carpeta")).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bb, text="Cerrar", command=self.destroy).pack(side=tk.RIGHT)
+        prox = self._proximo(embarque)
+        if prox:
+            ttk.Button(bb, text=f"Siguiente borrador: {prox[1]} ▶", command=lambda: self._seguir(prox[0])).pack(
+                side=tk.RIGHT, padx=6)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.update_idletasks()
+        _centrar(self, parent, max(620, self.winfo_reqwidth()), self.winfo_reqheight())
+        tv.focus_set()
+
+    @staticmethod
+    def _proximo(embarque):
+        """El borrador sin emitir que sigue por número de embarque (o el primero pendiente)."""
+        emi = R.emitidos_por_embarque()
+        pend = sorted(((T.clave_orden(r["embarque"]), c, r["embarque"]) for c, r in R.listar_borradores()
+                       if r["embarque"] and r["embarque"] != embarque and not r["emitido"]
+                       and r["embarque"].strip() not in emi))
+        sig = [x for x in pend if x[0] > T.clave_orden(embarque)] or pend
+        return sig[0][1:] if sig else None
+
+    def _ver(self):
+        if self.tv.selection():
+            _abrir(self, self.hechos[int(self.tv.selection()[0])], "el COA")
+
+    def _seguir(self, clave):
+        self.siguiente = clave
+        self.destroy()
 
 
 class ElegirPLDialog(tk.Toplevel):
@@ -1254,6 +1460,9 @@ class RegistroDialog(tk.Toplevel):
         e = _buscador(fb, self.q, self._llenar)
         _filtro(fb, "Cliente:", self.v_cli,
                 ["Todos"] + sorted({f["Cliente"] for f in self.filas if f["Cliente"]}, key=S.fold), self._llenar, 28)
+        self.v_vig = tk.BooleanVar(value=True)
+        ttk.Checkbutton(fb, text="Solo vigentes (sin repetidos ni reemplazados)", variable=self.v_vig,
+                        command=self._llenar).pack(side=tk.LEFT, padx=10)
         self.lbl_n = ttk.Label(fb, foreground="gray")
         self.lbl_n.pack(side=tk.RIGHT)
         self.tv = _tabla(self, [(c, c, w) for c, w in self.COLS], 18, "browse", ("Cliente", "Producto"), padx=12)
@@ -1270,8 +1479,11 @@ class RegistroDialog(tk.Toplevel):
 
     def _llenar(self):
         self.tv.delete(*self.tv.get_children())
+        vig = {id(f) for f in R.vigentes(self.filas)}
         for i in range(len(self.filas) - 1, -1, -1):            # lo último emitido, arriba
             f = self.filas[i]
+            if self.v_vig.get() and id(f) not in vig:
+                continue
             if self.v_cli.get() not in ("Todos", f["Cliente"]):
                 continue
             if T.calza(self.q.get(), *(f[c] for c, _ in self.COLS)):
@@ -1469,7 +1681,10 @@ class CalidadDialog(tk.Toplevel):
         ttk.Button(bb, text="Vacíos = 0", command=self._ceros).pack(side=tk.LEFT)
         ttk.Label(bb, text="El % se agrega solo cuando el límite está en %.", foreground="gray").pack(side=tk.LEFT, padx=8)
         ttk.Button(bb, text="Aceptar", command=self._ok).pack(side=tk.RIGHT)
-        ttk.Button(bb, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=6)
+        salir = _salida_segura(self, lambda: [(f["vn"].get(), f["vl"].get(), f["vr"].get()) for f in self.filas
+                                              if not f["borrada"]], "Calidad")
+        ttk.Button(bb, text="Cancelar", command=salir).pack(side=tk.RIGHT, padx=6)
+        _rueda(self, canvas)
         _centrar(self, parent, 1060, 620)
         self.after(100, self._nav)
 

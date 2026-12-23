@@ -40,8 +40,57 @@ def clave_borrador(embarque, productos):
     return re.sub(r"[^A-Za-z0-9_-]+", "_", S.fold(base)).strip("_")[:80] or "borrador"
 
 
+def _con_dato(d):
+    return any(str(v or "").strip() for v in (d or {}).values())
+
+
+def tiene_trabajo(d):
+    """True si el borrador tiene algún resultado digitado (calidad o microbiología)."""
+    d = d or {}
+    return (any(str(f.get("resultado") or "").strip() for c in d.get("calidad", {}).values()
+                for f in (c or {}).get("orden", []))
+            or any(_con_dato(r) for lotes in d.get("micro", {}).values() for r in (lotes or {}).values()))
+
+
+def faltan_micro(formato, resultados):
+    """Nombres de los parámetros que hay que digitar y siguen vacíos en un lote."""
+    r, out = resultados or {}, []
+    for p in (formato or {}).get("parametros", []):
+        if not p.get("ingresar"):
+            continue
+        k = p["clave"]
+        if p.get("n_series") and (formato or {}).get("tipo") == "n_series":
+            llenos = sum(1 for n in range(1, 6) if str(r.get(f"{k}_n{n}") or "").strip())
+            if llenos < 5:
+                out.append(p["nombre"] + (f" ({llenos} de 5)" if llenos else ""))
+        elif not str(r.get(k) or "").strip():
+            out.append(p["nombre"])
+    return out
+
+
+def avance(estado, producto, formatos):
+    """Cuánto falta de un producto: (calidad con resultado, filas de calidad, lotes con micro completa, lotes)."""
+    orden = [f for f in ((estado.get("calidad", {}).get(producto) or {}).get("orden", [])) if f.get("parametro")]
+    lotes = [str(l["lote"]) for l in estado.get("lotes", {}).get(producto, [])]
+    mic = estado.get("micro", {}).get(producto) or {}
+    fmt = formatos.get(estado.get("formatos", {}).get(producto, ""), {})
+    listos = sum(1 for l in lotes if _con_dato(mic.get(l)) and not faltan_micro(fmt, mic.get(l)))
+    return sum(1 for f in orden if str(f.get("resultado") or "").strip()), len(orden), listos, len(lotes)
+
+
+def _respaldar(clave):
+    """Copia el borrador a 'anteriores' antes de que se pise con uno sin resultados."""
+    import shutil
+    carpeta = os.path.join(DIR_BORRADORES, "anteriores")
+    os.makedirs(carpeta, exist_ok=True)
+    shutil.copy2(os.path.join(DIR_BORRADORES, clave + ".json"),
+                 os.path.join(carpeta, f"{clave}_{datetime.now():%Y%m%d-%H%M%S}.json"))
+
+
 def guardar_borrador(clave, estado):
     os.makedirs(DIR_BORRADORES, exist_ok=True)
+    if not tiene_trabajo(estado) and tiene_trabajo(leer_borrador(clave)):
+        _respaldar(clave)
     estado = dict(estado, guardado=datetime.now().strftime("%d-%m-%Y %H:%M"))
     ruta = os.path.join(DIR_BORRADORES, clave + ".json")
     tmp = ruta + ".tmp"
@@ -60,28 +109,42 @@ def leer_borrador(clave):
         return None
 
 
-def listar_borradores():
-    """[(clave, resumen)] del más reciente al más antiguo."""
-    out = []
-    if not os.path.isdir(DIR_BORRADORES):
+def listar_borradores(formatos=None, anteriores=False):
+    """[(clave, resumen)] del más reciente al más antiguo. anteriores=True lista los respaldos."""
+    out, pre = [], "anteriores/" if anteriores else ""
+    carpeta = os.path.join(DIR_BORRADORES, "anteriores") if anteriores else DIR_BORRADORES
+    if not os.path.isdir(carpeta):
         return out
-    for nombre in os.listdir(DIR_BORRADORES):
+    for nombre in os.listdir(carpeta):
         if not nombre.endswith(".json"):
             continue
-        clave = nombre[:-5]
-        ruta = os.path.join(DIR_BORRADORES, nombre)
+        ruta = os.path.join(carpeta, nombre)
         try:
             with open(ruta, encoding="utf-8") as f:
                 d = json.load(f)
-        except (OSError, ValueError):
+            info = d.get("info", {})
+            av = [avance(d, p, formatos or {}) for p in d.get("productos", [])]
+        except (OSError, ValueError, AttributeError, TypeError, KeyError):
             continue
-        info = d.get("info", {})
-        out.append((os.path.getmtime(ruta), clave, {
+        cal, filas, mic, lotes = (sum(x[i] for x in av) for i in range(4))
+        sin_calidad = sum(1 for x in av if not x[1])
+        out.append((os.path.getmtime(ruta), pre + nombre[:-5], {
             "guardado": d.get("guardado", ""), "cliente": info.get("cliente", ""),
             "embarque": info.get("embarque", ""), "productos": d.get("productos", []),
-            "emitido": d.get("emitido", "")}))
-    out.sort(reverse=True)
+            "emitido": d.get("emitido", ""),
+            "calidad": (f"{cal}/{filas}" if filas else "—") + (f" (sin datos: {sin_calidad})" if sin_calidad and filas else ""),
+            "micro": f"{mic}/{lotes}" if lotes else "—",
+            "completo": bool(av) and not sin_calidad and cal == filas and mic == lotes > 0}))
+    out.sort(reverse=True, key=lambda x: x[:2])
     return [(c, r) for _, c, r in out]
+
+
+def emitidos_por_embarque():
+    """{embarque: fecha del último COA emitido}, según el registro."""
+    try:
+        return {f["Embarque"].strip(): f["Fecha emisión"] for f in leer_registro() if f["Embarque"].strip()}
+    except Exception:
+        return {}
 
 
 def borrar_borrador(clave):
@@ -147,6 +210,13 @@ def leer_registro():
         wb.close()
     filas += [dict(zip(COLUMNAS, v)) for v in _leer_pendientes()]
     return [{c: "" if f.get(c) is None else str(f[c]) for c in COLUMNAS} for f in filas]
+
+
+def vigentes(filas):
+    """Solo el último registro de cada N° COA, sin los que ya fueron reemplazados por una revisión nueva."""
+    ultimo = {f["N° COA"]: i for i, f in enumerate(filas)}
+    reemplazados = {f["Reemplaza a"] for f in filas if f["Reemplaza a"]}
+    return [f for i, f in enumerate(filas) if ultimo[f["N° COA"]] == i and f["N° COA"] not in reemplazados]
 
 
 def _leer_pendientes():
