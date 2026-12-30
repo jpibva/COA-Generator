@@ -1,3 +1,4 @@
+import json
 import os
 
 import coa3_doc as D
@@ -286,3 +287,136 @@ def test_sysco_lleva_hepatitis_y_norovirus():
     R.completar_defecto(F["Sysco"], lotes)
     assert lotes["12316VAL"]["HepA"] == lotes["12316VAL"]["Norovirus"] == "Negative"
     assert lotes["12316VAL"]["Salmonella"] == "Absence" and lotes["2"] == {}
+
+
+# ------------------------------------------------------------------ v4.2: controles antes y después de emitir
+def test_fuera_de_limite():
+    import coa3_control as C
+    fm, fc = C.fuera_micro, C.fuera_calidad
+    assert fm("<5.000 cfu/g", "100000") and fm("<5,000 cfu/g", "6500") and not fm("<100,000 cfu/g", "2800")
+    assert fm("<10 cfu/g", "<10") is False and fm("<10 cfu/g", "10") is True and fm("<100 cfu/g", "NE: 1,0x10^1") is False
+    assert fm("Negative in 25g", "Absence") is False and fm("Absent / 25g", "Positive") is True
+    assert fm("(1,000 – 5,000) cfu/g < 5,000 CFU/g combined yeast and mold", "4999") is False
+    assert fm("", "5") is None and fm("<10 cfu/g", "") is None and fm("Negative in 25g", "<10") is None
+    assert fc("5%", "32.5%") and fc("5%", "5%") is False and fc("5%; 1%", "4.3%") is False and fc("2.5%", "4.6%")
+    assert fc("180 to 550 units / lb (454g)", "0") and fc("7 - 13", "10,8") is False and fc("3.2 – 4.0", "4.6")
+    assert fc(">8", "12º") is False and fc(">17", "16") and fc("12+-2", "14") is False
+    assert fc("None", "None") is False and fc("None", "2") and fc("1/440 Lb.", "0") is False
+    assert fc("1/32″", "1") is None and fc("N/A", "3") is None
+
+
+def _fila(no, prod, lotes="1", **k):
+    import coa3_registro as R
+    return {**dict.fromkeys(R.COLUMNAS, ""), "N° COA": no, "Producto": prod, "Lotes": lotes, **k}
+
+
+def test_numeracion_desde_el_registro():
+    import coa3_control as C
+    reg = [_fila("COA-E010191-01", "MANGO (PERU)"), _fila("COA-E010191-01", "MANGO"), _fila("COA-E010191-02", "FRESA"),
+           _fila("COA-E010191-02-R02", "FRESA"), _fila("COA-E0101-01", "OTRO")]
+    n = C.numerar(reg, "COA-E010191", ["FRESA", "KIWI", "MANGO (PERU)"])      # otro orden, uno nuevo
+    assert (n["FRESA"]["base"], n["FRESA"]["rev"], n["FRESA"]["anterior"]) == ("COA-E010191-02", 2, "COA-E010191-02-R02")
+    assert (n["KIWI"]["base"], n["KIWI"]["rev"]) == ("COA-E010191-03", 0)
+    assert (n["MANGO (PERU)"]["base"], n["MANGO (PERU)"]["rev"]) == ("COA-E010191-01", 1)
+    assert C.numerar([], "COA-E1", ["A", "B"])["B"]["base"] == "COA-E1-02" and C.numero("COA-E1-02", 3) == "COA-E1-02-R03"
+    man = [_fila("COA-M261230-01", "MANGO", Cliente="Uno")]
+    assert C.numerar(man, "COA-M261230", ["MANGO"], manual=True, cliente="Dos")["MANGO"]["base"] == "COA-M261230-02"
+    assert C.numerar(man, "COA-M261230", ["MANGO"], manual=True, cliente="Uno")["MANGO"]["rev"] == 1
+
+
+def test_formato_renombrado_se_sigue():
+    import coa3_registro as R
+    ren = {"A": "B", "B": "C", "X": "Y", "Y": "X"}
+    assert R.formato_vigente("A", {"C": {}}, ren) == "C" and R.formato_vigente("X", {"C": {}}, ren) == ""
+
+
+def test_parametros_de_regla_se_exigen_y_no_se_inventan():
+    import coa3_doc as D
+    import coa3_registro as R
+    import coa3_specs as S
+    from coa_formats import DEFAULT_MICRO_FORMATS as F
+    st = S.Store()
+    st.reglas = json.loads(json.dumps(S.REGLAS_DEFAULT))
+    gv = F["VLM Great Value"]
+    completo = st.formato_completo("VLM Foods", "BERRY MEDLEY GREAT VALUE", gv)
+    assert [p["clave"] for p in completo["parametros"]][-2:] == ["HepA", "Norovirus"] and len(gv["parametros"]) == 7
+    assert "Hepatitis A" in R.faltan_micro(completo, {"Listeria": "None detected"})
+    lotes = [{"lote": "1", "cajas": 1, "neto": 1, "bruto": 1, "produccion": None, "vencimiento": None}]
+    m = D.construir_modelo(store=st, info={"cliente": "VLM Foods"}, producto="BERRY MEDLEY GREAT VALUE", lotes=lotes, ficha=None,
+                           formato_nombre="VLM Great Value", formato=gv, micro_resultados={}, calidad=[], brix={}, ph={}, coa_no="X")
+    assert m["micro_res"] == {} and m["micro_cols"][-1]["spec"].replace(" ", "") == "Negativein25g"
+    vlm = st.formato_completo("VLM Foods", "STRAWBERRIES", F["VLM Kit Estándar"])
+    assert [p["clave"] for p in vlm["parametros"]].count("HepA") == 1
+
+
+def test_pegar_micro_desde_excel():
+    import coa3_control as C
+    from coa_formats import DEFAULT_MICRO_FORMATS as F
+    prods = {"FRESA": ["63071", "63081"], "MANGO": ["63071"]}
+    fm = {"FRESA": F["Estándar"], "MANGO": F["Estándar"]}
+    t = "Lote\tProducto\tRecuento total\tLevaduras\tMohos\tpH\n63071-2\tFRESA\t2.800\t740\t\t3\n63081\tFRESA\t<10\t20\t30\t4\n99999\tFRESA\t1\t1\t1\t1"
+    c, av, no = C.leer_pegado(t, prods, fm)
+    assert c == {("FRESA", "63071"): {"TPC": "2.800", "Yeast": "740"}, ("FRESA", "63081"): {"TPC": "<10", "Yeast": "20", "Mold": "30"}}
+    assert no == ["pH"] and any("99999" in a for a in av)
+    # al revés: parámetros hacia abajo; el lote repetido en dos productos va al que está abierto
+    c, av, _ = C.leer_pegado("Parámetro\t63071\t63081\nTotal Plate Count\t5\t6\nE. coli\t<10\t<10", prods, fm, "FRESA")
+    assert c[("FRESA", "63071")] == {"TPC": "5", "Ecoli": "<10"} and ("MANGO", "63071") not in c
+    c, av, _ = C.leer_pegado("Lote\tTPC\n63071\t5", prods, fm)
+    assert not c and "varios productos" in av[0]
+    # n1 a n5: cinco filas por lote, con la celda del lote combinada
+    gv = {"KIT": F["VLM Great Value"]}
+    t = "Lot\tn\tTPC\tSalmonella\n555\tn1\t10\tNone detected\n" + "\n".join(f"\tn{i}\t{i}0\t" for i in range(2, 6))
+    c, _, _ = C.leer_pegado(t, {"KIT": ["555"]}, gv)
+    assert c[("KIT", "555")] == {**{f"TPC_n{i}": f"{i}0" for i in range(1, 6)}, "Salmonella": "None detected"}
+    assert C.leer_pegado("hola", prods, fm)[0] == {}
+
+
+def test_comparar_lotes_y_buscar_lote(tmp_path, monkeypatch):
+    from datetime import datetime
+    import coa3_control as C
+    monkeypatch.setattr(C, "DIR_EMITIDOS", str(tmp_path / "emitidos"))
+    f = datetime(2026, 10, 19)
+    a = {"P": [{"lote": "1", "cajas": 111, "neto": 5, "bruto": 6, "produccion": f}]}
+    b = {"P": [{"lote": "1", "cajas": 280.0, "neto": 5.0, "bruto": 6, "produccion": f}, {"lote": "2", "cajas": 1}], "Q": [{"lote": "9", "cajas": 1}]}
+    assert C.comparar_lotes(a, b) == [("P", "1", "Cajas", "111", "280"), ("P", "2", "Lote", "no estaba", "1 cajas"),
+                                      ("Q", "", "Producto", "no estaba", "nuevo")]
+    assert C.comparar_lotes(b, b) == []
+    reg = [_fila("COA-E1-01", "P", "630712, 63071", Embarque="E-1"), _fila("COA-E1-01-R02", "P", "63071", Embarque="E-1", **{"Reemplaza a": "COA-E1-01"})]
+    borr = [{"info": {"embarque": "E-2"}, "lotes": {"P": [{"lote": "63071", "cajas": 3}]}}, {"info": {"embarque": "E-1"}, "lotes": {"P": [{"lote": "63071", "cajas": 3}]}}]
+    r = C.buscar_lote("63071-2", reg, borr)
+    assert [x["Estado"] for x in r] == ["Vigente", "Borrador, sin emitir", "Reemplazado"] and r[1]["Embarque"] == "E-2"
+
+
+def test_respaldo_y_restauracion(tmp_path, monkeypatch):
+    import coa3_control as C
+    import coa3_specs as S
+    d = tmp_path / "COA3"
+    (d / "borradores").mkdir(parents=True)
+    (d / "reglas.json").write_text("bueno")
+    (d / "borradores" / "a.json").write_text("viejo")
+    (tmp_path / "config.json").write_text("cfg")
+    monkeypatch.setattr(S, "DIR", str(d))
+    monkeypatch.setattr(S, "APP_DIR", str(tmp_path))
+    monkeypatch.setattr(C, "DIR_RESPALDOS", str(tmp_path / "R"))
+    assert C.respaldo_diario() and not C.respaldo_diario()
+    (d / "reglas.json").write_text("malo")
+    (d / "borradores" / "a.json").write_text("nuevo")
+    assert C.restaurar(C.listar_respaldos()[0][0], ["ajustes"]) == 2
+    assert (d / "reglas.json").read_text() == "bueno" and (d / "borradores" / "a.json").read_text() == "nuevo"
+    assert len(C.listar_respaldos()) == 2
+
+
+def test_registro_antiguo_recibe_columnas_nuevas(tmp_path, monkeypatch):
+    from openpyxl import Workbook, load_workbook
+    import coa3_registro as R
+    ruta = tmp_path / "Registro.xlsx"
+    wb = Workbook()
+    wb.active.append(R.COLUMNAS[:16])
+    wb.active.append(["x"] * 16)
+    wb.save(ruta)
+    monkeypatch.setattr(R, "F_REGISTRO", str(ruta))
+    monkeypatch.setattr(R, "F_PENDIENTE", str(tmp_path / "p.csv"))
+    assert R.registrar([_fila("COA-E1-01", "P", Motivo="cajas")]) == ""
+    assert [c.value for c in load_workbook(ruta).active[1]] == R.COLUMNAS and R.leer_registro()[1]["Motivo"] == "cajas"
+    ruta.write_text("dañado")
+    assert "en espera" in R.registrar([_fila("COA-E1-02", "P")]) and (tmp_path / "p.csv").exists()

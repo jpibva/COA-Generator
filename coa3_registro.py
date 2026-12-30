@@ -14,7 +14,7 @@ DIR_BORRADORES = os.path.join(S.DIR, "borradores")
 F_REGISTRO = os.path.join(S.DIR, "Registro_COAs.xlsx")
 F_PENDIENTE = os.path.join(S.DIR, "registro_pendiente.csv")
 COLUMNAS = ["Fecha emisión", "N° COA", "Revisión", "Reemplaza a", "Cliente", "Embarque", "PO", "Producto",
-            "Ficha", "Lotes", "N° lotes", "Cajas", "Kg netos", "Archivo", "Emitido por", "Origen"]
+            "Ficha", "Lotes", "N° lotes", "Cajas", "Kg netos", "Archivo", "Emitido por", "Origen", "Motivo", "Fuera de límite"]
 
 
 # =====================================================================
@@ -82,6 +82,15 @@ def completar_defecto(formato, lotes):
             for p in formato.get("parametros", []):
                 if p.get("defecto") and not str(r.get(p["clave"]) or "").strip():
                     r[p["clave"]] = p["defecto"]
+
+
+def formato_vigente(nombre, formatos, renombrados=None):
+    """Nombre actual de un formato, siguiendo los cambios de nombre. '' si ya no existe."""
+    vistos = set()
+    while nombre not in formatos and nombre in (renombrados or {}) and nombre not in vistos:
+        vistos.add(nombre)
+        nombre = renombrados[nombre]
+    return nombre if nombre in formatos else ""
 
 
 def avance(estado, producto, formatos):
@@ -199,11 +208,14 @@ def registrar(filas):
     todas = pendientes + [[str(f.get(c, "")) for c in COLUMNAS] for f in filas]
     try:
         _escribir_excel(todas)
-    except PermissionError:
+    except Exception as e:                 # abierto, dañado o sin permiso: el COA ya salió, la fila no se puede perder
         with open(F_PENDIENTE, "w", newline="", encoding="utf-8-sig") as f:
             csv.writer(f).writerows(todas)
-        return ("Registro_COAs.xlsx está abierto: los datos quedaron en espera y se agregarán "
-                "la próxima vez que generes con el Excel cerrado.")
+        if isinstance(e, PermissionError):
+            return ("Registro_COAs.xlsx está abierto: los datos quedaron en espera y se agregarán "
+                    "la próxima vez que generes con el Excel cerrado.")
+        return (f"No se pudo escribir Registro_COAs.xlsx ({e}).\n\nLos datos quedaron en espera. Si el Excel está dañado, "
+                "repónlo desde ☰ Más → Respaldos.")
     if pendientes:
         try:
             os.remove(F_PENDIENTE)
@@ -250,6 +262,10 @@ def _escribir_excel(filas):
     if os.path.exists(F_REGISTRO):
         wb = load_workbook(F_REGISTRO)
         ws = wb.active
+        for i, c in enumerate(COLUMNAS, 1):            # registros anteriores a la v4.2: les faltan las columnas nuevas
+            if not ws.cell(1, i).value:
+                ws.cell(1, i, c)._style = ws.cell(1, 1)._style
+                ws.column_dimensions[ws.cell(1, i).column_letter].width = 40
     else:
         wb = Workbook()
         ws = wb.active
@@ -258,7 +274,7 @@ def _escribir_excel(filas):
         for c in ws[1]:
             c.font = Font(bold=True, color="FFFFFF")
             c.fill = PatternFill("solid", fgColor="16324F")
-        for col, w in zip("ABCDEFGHIJKLMNOP", (16, 22, 9, 22, 28, 12, 12, 40, 9, 40, 9, 9, 11, 60, 14, 10)):
+        for col, w in zip("ABCDEFGHIJKLMNOPQR", (16, 22, 9, 22, 28, 12, 12, 40, 9, 40, 9, 9, 11, 60, 14, 10, 40, 40)):
             ws.column_dimensions[col].width = w
         ws.freeze_panes = "A2"
     for f in filas:

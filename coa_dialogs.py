@@ -111,8 +111,9 @@ class MicrobiologyInputDialog(tk.Toplevel):
     _copiado = None     # (valores, descripción): sirve también al abrir la ventana en otro embarque
 
     def __init__(self, parent, productos_lotes, productos_formatos, cliente, micro_history, existing_results=None,
-                 producto_inicial=None, texto_ok="✔  Confirmar y Generar"):
+                 producto_inicial=None, texto_ok="✔  Confirmar y Generar", completar=None):
         super().__init__(parent)
+        self.completar = completar or (lambda producto, formato: formato)    # agrega los parámetros que piden las reglas
         self.producto_inicial, self.texto_ok = producto_inicial, texto_ok
         self.title("Resultados Microbiológicos")
         self.geometry(f"{Z.px(980)}x{Z.px(680)}")  # Cambiado a 980px para dar margen a n1...n5
@@ -152,6 +153,7 @@ class MicrobiologyInputDialog(tk.Toplevel):
         btn.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=8)
         ttk.Button(btn, style="Accent.TButton", text=self.texto_ok, command=self._on_confirm).pack(side=tk.RIGHT, padx=5)
         ttk.Button(btn, text="✘  Cancelar",            command=self._on_cancel).pack(side=tk.RIGHT)
+        ttk.Button(btn, text="📥  Pegar tabla desde Excel…", command=self._pegar_excel).pack(side=tk.LEFT, padx=(0, 10))
         self.lbl_aviso = ttk.Label(btn, style="Info.TLabel", font=("Segoe UI", 9, "bold"),
                                    text=f"Copiado: {self._copiado[1]}" if self._copiado else "")
         self.lbl_aviso.pack(side=tk.LEFT)
@@ -215,11 +217,16 @@ class MicrobiologyInputDialog(tk.Toplevel):
 
     def _rebuild_lote_tabs(self, producto, lotes):
         container = self.lote_nb_frames[producto]
+        if self.vars.get(producto):          # al cambiar de formato no se pierde lo recién digitado
+            previos = dict(self.existing_results.get(producto, {}))
+            for lote, campos in self.vars[producto].items():
+                previos[lote] = {**previos.get(lote, {}), **{k: v.get() for k, v in campos.items()}}
+            self.existing_results = {**self.existing_results, producto: previos}
         for w in container.winfo_children():
             w.destroy()
 
         fmt_nombre = self.formato_vars[producto].get()
-        fmt        = config["micro_formats"].get(fmt_nombre, {})
+        fmt        = self.completar(producto, config["micro_formats"].get(fmt_nombre, {}))
         params     = fmt.get("parametros", [])
         tipo       = fmt.get("tipo", "simple")
 
@@ -239,7 +246,7 @@ class MicrobiologyInputDialog(tk.Toplevel):
     def _marcar_lote(self, producto, lote):
         """✔ en la pestaña del lote cuando no le falta ningún resultado que haya que digitar."""
         from coa3_registro import faltan_micro
-        fmt = config["micro_formats"].get(self.formato_vars[producto].get(), {})
+        fmt = self.completar(producto, config["micro_formats"].get(self.formato_vars[producto].get(), {}))
         vals = {k: v.get() for k, v in self.vars[producto][lote].items()}
         listo = vals and not faltan_micro(fmt, vals)
         i = list(self.productos_lotes[producto]).index(lote)
@@ -294,6 +301,21 @@ class MicrobiologyInputDialog(tk.Toplevel):
         faltan = len(vals) - n
         self._avisar(f"Pegado en lote {lote}: {n} resultados del {origen.split(' (')[0]}" + (
             f". {faltan} no existen en este formato" if faltan else ""), not faltan)
+
+    def _pegar_excel(self):
+        """Resultados de todos los lotes de una vez, desde una tabla copiada en Excel."""
+        from coa3_ventanas import PegarMicroDialog
+        formatos = {p: self.completar(p, config["micro_formats"].get(v.get(), {})) for p, v in self.formato_vars.items()}
+        dlg = PegarMicroDialog(self, self.productos_lotes, formatos, self._lote_visible()[0])
+        self.wait_window(dlg)
+        n = 0
+        for (p, lote), vals in (dlg.resultado or {}).items():
+            for k, v in vals.items():
+                if k in self.vars[p].get(lote, {}):
+                    self.vars[p][lote][k].set(v)
+                    n += 1
+        if n:
+            self._avisar(f"{n} resultados cargados desde Excel en {len(dlg.resultado)} lote(s).")
 
     def _deshacer_pegado(self):
         if not self._antes_de_pegar:
@@ -896,6 +918,8 @@ class MicroFormatEditor(tk.Toplevel):
         if renombra:
             viejo = self._actual
             formatos.pop(nombre, None)
+            # los embarques y borradores que usaban el nombre anterior siguen el cambio
+            config.setdefault("formatos_renombrados", {})[viejo] = nombre
             config["micro_formats"] = {(nombre if k == viejo else k): (fmt if k == viejo else f) for k, f in formatos.items()}
             for m in ("client_map", "brand_map"):
                 for e in config.get(m, []):
@@ -907,6 +931,7 @@ class MicroFormatEditor(tk.Toplevel):
             formatos[nombre] = fmt
         if nombre in config.get("formatos_borrados", []):
             config["formatos_borrados"].remove(nombre)
+        config.get("formatos_renombrados", {}).pop(nombre, None)
         save_config(config)
         self._abrir(nombre)
         self._avisar(f"✔ '{nombre}' guardado.")

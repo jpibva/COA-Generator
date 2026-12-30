@@ -121,17 +121,13 @@ def corto_spec(spec):
     return s.strip()
 
 
-def construir_modelo(*, store, info, producto, lotes, ficha, formato_nombre, formato,
-                     micro_resultados, calidad, brix, ph, coa_no, fecha_emision=None, extras=None,
-                     nota_mix=False):
-    """Junta todo lo necesario para dibujar el COA de un producto."""
-    import coa3_specs as S
+def columnas_micro(store, cliente, producto, ficha, formato_nombre, formato):
+    """Columnas de micro del COA con su especificación y de dónde salió. La usan el documento y 'Opciones COA'."""
     from coa3_specs import clave_std_param
-    cliente = info.get("cliente", "")
     tipo = formato.get("tipo", "simple")
     plan = store.reglas.get("planes_muestreo", {}).get(formato_nombre, {})
     columnas = []
-    for p in formato.get("parametros", []):
+    for p in store.formato_completo(cliente, producto, formato)["parametros"]:
         clave = clave_std_param(p)
         spec, origen = store.spec_micro(cliente, ficha, clave)
         if not spec:                       # la ficha no lo trae: la del formato, o la de la regla de ese parámetro
@@ -139,25 +135,25 @@ def construir_modelo(*, store, info, producto, lotes, ficha, formato_nombre, for
             regla = next((x.get("spec", "") for x in store.parametros_extra(cliente, producto)
                           if x.get("clave") == p["clave"]), "")
             spec = p.get("spec") or regla
-            origen = "Formato " + formato_nombre if spec else ""
+            origen = ("Regla: parámetros extra" if p.get("por_regla") else "Formato " + formato_nombre) if spec else ""
         col = {"clave": p["clave"], "nombre": p["nombre"], "clave_std": clave,
                "spec": spec, "origen": origen,
                "n_series": bool(p.get("n_series")) and tipo == "n_series"}
         if tipo == "n_series" and p["clave"] in plan:
             col.update(plan[p["clave"]])
         columnas.append(col)
+    return columnas
+
+
+def construir_modelo(*, store, info, producto, lotes, ficha, formato_nombre, formato,
+                     micro_resultados, calidad, brix, ph, coa_no, fecha_emision=None, extras=None,
+                     nota_mix=False):
+    """Junta todo lo necesario para dibujar el COA de un producto."""
+    import coa3_specs as S
+    cliente = info.get("cliente", "")
+    tipo = formato.get("tipo", "simple")
+    columnas = columnas_micro(store, cliente, producto, ficha, formato_nombre, formato)
     micro_resultados = {k: dict(v) for k, v in (micro_resultados or {}).items()}
-    for extra in store.parametros_extra(cliente, producto):
-        if any(c["clave"] == extra["clave"] or c["clave_std"] == extra.get("clave_std") for c in columnas):
-            continue
-        spec, origen = store.spec_micro(cliente, ficha, extra.get("clave_std", ""))
-        columnas.append({"clave": extra["clave"], "nombre": extra["nombre"], "clave_std": extra.get("clave_std", ""),
-                         "spec": spec or extra.get("spec", ""), "origen": origen or "Regla: parámetros extra",
-                         "n_series": False})
-        for l in lotes:
-            r = micro_resultados.setdefault(l["lote"], {})
-            if not str(r.get(extra["clave"], "")).strip():
-                r[extra["clave"]] = extra.get("resultado", "")
     fecha_emision = fecha_emision or datetime.now()
     prods = [l["produccion"] for l in lotes if l["produccion"]]
     vencs = [l["vencimiento"] for l in lotes if l["vencimiento"]]

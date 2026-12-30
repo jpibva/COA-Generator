@@ -12,10 +12,12 @@ import tkinter as tk
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
+import coa3_control as C
 import coa3_doc as D
 import coa3_registro as R
 import coa3_specs as S
 import coa3_tablas as T
+import coa3_ventanas as W
 import coa_tema as Z
 from coa_config import config
 from coa_detect import _detect_micro_format, canonical_client
@@ -160,7 +162,29 @@ def calidad_desde_ficha(ficha, resultados):
         orden.append({"parametro": n, "limite": lim, "resultado": quedan.pop(n, ""), "orig": lim if orig is None else orig})
     dato = {o["parametro"]: {"limite": o["limite"], "resultado": o["resultado"]} for o in orden}
     return ({"filas": [{k: o[k] for k in ("parametro", "limite", "resultado")} for o in orden[2:]],
-             "brix": dato["°Brix"], "ph": dato["pH"], "nota_mix": mix, "orden": orden}, sorted(quedan))
+             "brix": dato["°Brix"], "ph": dato["pH"], "nota_mix": mix, "orden": orden,
+             "ficha": ficha.get("codigo"), "ficha_asignada": ficha.get("codigo")}, sorted(quedan))
+
+
+def formatos_con_alias():
+    """Formatos por nombre, incluidos los nombres antiguos de los que se renombraron."""
+    f = config["micro_formats"]
+    ren = config.get("formatos_renombrados", {})
+    return {**{v: f[R.formato_vigente(v, f, ren)] for v in ren if R.formato_vigente(v, f, ren)}, **f}
+
+
+def armar_modelo(store, est, producto, coa_no="", fecha=None):
+    """El COA de un producto, tal como saldría impreso, a partir del estado de un embarque o de un borrador."""
+    nombre = est.get("formatos", {}).get(producto, "")
+    cal = est.get("calidad", {}).get(producto) or {"filas": [], "brix": {}, "ph": {}}
+    m = D.construir_modelo(
+        store=store, info={k: str(v or "").strip() for k, v in est.get("info", {}).items()}, producto=producto,
+        lotes=est.get("lotes", {}).get(producto) or [], ficha=store.ficha_de(producto), formato_nombre=nombre,
+        formato=formatos_con_alias().get(nombre, {"tipo": "simple", "parametros": []}),
+        micro_resultados=est.get("micro", {}).get(producto, {}),
+        calidad=cal["filas"], brix=cal["brix"], ph=cal["ph"], coa_no=coa_no, fecha_emision=fecha,
+        extras=est.get("extras", []), nota_mix=cal.get("nota_mix", False))
+    return aplicar_opciones(m, est.get("opciones", {}).get(producto))
 
 
 def _carpeta_ficha(f):
@@ -223,12 +247,23 @@ class TabCOANuevo(ttk.Frame):
         self.opciones = {}           # producto -> pesticidas / organoléptico / micro (OpcionesDialog)
         self.sin_ficha = set()       # productos que se hacen sin ficha (COA manual)
         self.vars_emb = {}
+        self.total_pl = None         # cajas que declara el PL, para comprobar que nada se pierda en el camino
+        self._alertas = {}           # (producto, ficha) -> alerta de ficha dudosa ya calculada
         self._cargando = False
         self._job_guardar = None
         instalar_copiar_pegar(root)
         self._build()
         for v in list(self.vars_emb.values()) + [self.var_fecha]:
             v.trace_add("write", lambda *a: self._autoguardar())
+        self.after(4000, lambda: threading.Thread(target=self._respaldo_diario, daemon=True).start())
+
+    @staticmethod
+    def _respaldo_diario():
+        try:
+            C.respaldo_diario()
+        except Exception:
+            import logging
+            logging.error("No se pudo hacer el respaldo diario", exc_info=True)
 
     # ------------------------------------------------------------ UI
     def _build(self):
@@ -246,6 +281,10 @@ class TabCOANuevo(ttk.Frame):
         self.lbl_pl.pack(side=tk.LEFT, padx=8)
         mb = ttk.Menubutton(top, text="☰ Más", style="Menu.TMenubutton")
         self.menu_mas = tk.Menu(mb, tearoff=0)
+        self.menu_mas.add_command(label="🔎  Buscar un lote", command=lambda: self.wait_window(W.BuscarLoteDialog(self)))
+        self.menu_mas.add_command(label="🔁  Comparar con otro PL", command=self.comparar_pl)
+        self.menu_mas.add_command(label="💾  Respaldos", command=self.abrir_respaldos)
+        self.menu_mas.add_separator()
         self.menu_mas.add_command(label="📐  Reglas por cliente", command=self.abrir_reglas)
         self.menu_mas.add_command(label="🧫  Formatos de microbiología", command=self.abrir_formatos)
         self.menu_mas.add_command(label="⚙  Ajustes del COA", command=self.abrir_ajustes)
@@ -372,6 +411,7 @@ class TabCOANuevo(ttk.Frame):
         self.calidad, self.micro, self.extras = {}, {}, []
         self.opciones, self.sin_ficha = {}, set()
         self._emitido = ""
+        self.total_pl = None
         self._extras_btn()
 
     def cargar_pl_ruta(self, path):
@@ -412,9 +452,7 @@ class TabCOANuevo(ttk.Frame):
         self._refrescar()
         if self.tree.get_children():
             self.tree.selection_set(self.tree.get_children()[0])
-        n_lotes = sum(len(v) for v in self.lotes.values())
         cajas = sum(l["cajas"] for v in self.lotes.values() for l in v)
-        resumen = f"PL leído: {len(self.productos)} producto(s), {n_lotes} lote(s), {_miles_es(cajas)} cajas."
         total_pl = info.get("total_cajas_pl")
         try:
             total_pl = float(total_pl) if total_pl not in (None, "") else None
@@ -424,10 +462,8 @@ class TabCOANuevo(ttk.Frame):
             messagebox.showwarning(
                 "Revisar PL", f"El PL dice {_miles_es(total_pl)} cajas en total, pero leí {_miles_es(cajas)}.\n\n"
                 "Puede que falte un lote o un producto. Revisa con 🗂 Lotes… antes de generar.", parent=self)
-            self.lbl_estado.configure(text=resumen + f" ⚠ El PL dice {_miles_es(total_pl)}.", style="Aviso.TLabel")
-        else:
-            self.lbl_estado.configure(text=resumen + (" ✔ Cuadra con el total del PL." if total_pl else ""),
-                                      style="Ok.TLabel" if total_pl else "Nota.TLabel")
+        self.total_pl = total_pl
+        self._decir_cuadre()
         prev = R.leer_borrador(R.clave_borrador(self.vars_emb["embarque"].get(), self.productos))
         if prev and (R.tiene_trabajo(prev) or prev.get("opciones") or prev.get("extras")):
             detalle = "\n".join("• " + self._texto_avance(prev, p) for p in prev.get("productos", [])[:12])
@@ -438,6 +474,7 @@ class TabCOANuevo(ttk.Frame):
                     parent=self):
                 self._cargar_estado(prev, solo_trabajo=True)
                 self._cargando = True
+                self._decir_cuadre()              # con los lotes que quedaron, no con los que se leyeron
         if prev and prev.get("emitido"):
             self._emitido = prev["emitido"]
         faltan = [p for p in self.productos if not self.store.ficha_de(p)]
@@ -448,6 +485,81 @@ class TabCOANuevo(ttk.Frame):
             if len(self.productos) == 1:
                 self.tree.selection_set(self.tree.get_children()[0])
                 self.after(150, self.elegir_ficha)
+
+    def _cuadre(self):
+        """'' si las cajas son las del PL; si no, qué no cuadra."""
+        cajas = sum(l["cajas"] for v in self.lotes.values() for l in v)
+        if self.total_pl is None or abs(self.total_pl - cajas) <= 0.5:
+            return ""
+        return f"El PL dice {_miles_es(self.total_pl)} cajas y aquí hay {_miles_es(cajas)}."
+
+    def _decir_cuadre(self):
+        n_lotes = sum(len(v) for v in self.lotes.values())
+        cajas = sum(l["cajas"] for v in self.lotes.values() for l in v)
+        resumen = f"PL leído: {len(self.productos)} producto(s), {n_lotes} lote(s), {_miles_es(cajas)} cajas."
+        mal = self._cuadre()
+        self.lbl_estado.configure(text=resumen + (f" ⚠ {mal}" if mal else " ✔ Cuadra con el total del PL." if self.total_pl else ""),
+                                  style="Aviso.TLabel" if mal else "Ok.TLabel" if self.total_pl else "Nota.TLabel")
+
+    def comparar_pl(self):
+        """Compara los lotes en pantalla con otro PDF (por ejemplo, el PL corregido) y toma los que se elijan."""
+        if not self.productos:
+            messagebox.showinfo("Comparar PL", "Primero carga el embarque; después elige el PL con el que compararlo.", parent=self)
+            return
+        path = filedialog.askopenfilename(parent=self, title="PL con el que comparar",
+                                          initialdir=config.get("pdf_folder") or os.path.expanduser("~"), filetypes=[("PDF", "*.pdf")])
+        if not path:
+            return
+        try:
+            data = extract_data_from_pdf(path)
+        except Exception as e:
+            messagebox.showerror("Comparar PL", f"No se pudo leer el PL:\n{e}", parent=self)
+            return
+        if not data.get("products"):
+            messagebox.showwarning("Comparar PL", "No pude reconocer los lotes de ese PL.", parent=self)
+            return
+        venc, vida = D.vencimientos_pl(path), int(self.store.reglas.get("vida_util_meses", 24))
+        nuevos = {p: D.agrupar_lotes(data["products"], p, venc, vida)
+                  for p in dict.fromkeys(x["producto"] for x in data["products"])}
+        otro = data["general_info"].get("embarque", "")
+        mio = self.vars_emb["embarque"].get().strip()
+        difs = C.comparar_lotes(self.lotes, nuevos)
+        if not difs:
+            messagebox.showinfo("Comparar PL", "Los lotes, cajas, kilos y fechas son iguales.", parent=self)
+            return
+        dlg = W.CompararDialog(self, difs, "En pantalla", "Otro PL", (
+            f"⚠ Ese PL es del embarque {otro} y tienes abierto el {mio}.\n" if otro and mio and otro != mio else "") +
+            f"{os.path.basename(path)}: elige, por producto, qué lotes quedan. La calidad y la micro no se tocan.")
+        self.wait_window(dlg)
+        if not dlg.usar_nuevo:
+            return
+        for p in dlg.usar_nuevo:
+            if nuevos.get(p):
+                self.lotes[p] = nuevos[p]
+                if p not in self.productos:
+                    self.productos.append(p)
+                    self.formatos[p] = _detect_micro_format(self._cliente(), p)
+        if otro == mio or not otro:
+            try:
+                self.total_pl = float(data["general_info"].get("total_cajas_pl"))
+            except (TypeError, ValueError):
+                self.total_pl = None
+        quitados = [p for p in dlg.usar_nuevo if not nuevos.get(p)]
+        self._refrescar()
+        self._decir_cuadre()
+        if quitados:
+            messagebox.showinfo("Comparar PL", "Estos productos no vienen en el otro PL. Si ya no van, quítalos con 🗑:\n• " +
+                                "\n• ".join(quitados), parent=self)
+
+    def abrir_respaldos(self):
+        if self._job_guardar:
+            self.after_cancel(self._job_guardar)
+            self._guardar_ahora()
+        dlg = W.RespaldosDialog(self)
+        self.wait_window(dlg)
+        if dlg.restaurado:
+            self._cargando = True                 # que nada de lo que hay en memoria pise lo restaurado
+            self.root.destroy()
 
     def nuevo_manual(self):
         if self.productos and not messagebox.askyesno(
@@ -510,25 +622,92 @@ class TabCOANuevo(ttk.Frame):
         self.btn_extras.configure(text=f"+ Extras ({len(self.extras)})")
 
     def _refrescar(self):
+        for p, f in self.formatos.items():        # si el formato cambió de nombre en el editor, se sigue el cambio
+            self.formatos[p] = R.formato_vigente(f, config["micro_formats"], config.get("formatos_renombrados")) or f
         sel = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
+        completos = {p: self._formato(p) for p in self.productos}
         est = {"calidad": self.calidad, "micro": self.micro, "lotes": self.lotes, "formatos": self.formatos}
         for i, p in enumerate(self.productos):
             f = self.store.ficha_de(p)
             cajas = sum(l["cajas"] for l in self.lotes.get(p, []))
-            r, n, lm, nl = R.avance(est, p, config["micro_formats"])
+            r, n, lm, nl = R.avance(dict(est, formatos={p: p}), p, completos)
             cal = "—" if not n else "✔" if r == n else f"{r}/{n}"
             mic = "—" if not nl or not any(R._con_dato(x) for x in (self.micro.get(p) or {}).values()) else \
                 "✔" if lm == nl else f"{lm}/{nl}"
             fic = (f"{f['codigo']} · {f.get('producto', '')[:30]}" if f else
                    "Sin ficha (manual)" if p in self.sin_ficha else "⚠ elegir ficha")
+            if self._alerta_ficha(p, f):
+                fic = "⚠ " + fic
+            if self._limites_distintos(p):
+                cal = "⚠ " + cal
+            existe = self.formatos.get(p) in config["micro_formats"]
             self.tree.insert("", tk.END, iid=str(i), values=(p, len(self.lotes.get(p, [])), _miles_es(cajas), fic,
-                                                            self.formatos.get(p, ""), cal, mic),
-                             tags=("listo" if cal == mic == "✔" and (f or p in self.sin_ficha) else "falta",))
+                                                            self.formatos.get(p, "") if existe else "⚠ elegir formato",
+                                                            cal, mic),
+                             tags=("listo" if existe and cal == mic == "✔" and (f or p in self.sin_ficha) else "falta",))
         if sel and self.tree.exists(sel[0]):
             self.tree.selection_set(sel)
         T.reordenar(self.tree)
         self._autoguardar()
+
+    def _formato(self, p):
+        """Formato micro del producto con todo lo que se le pide: también lo que agregan las reglas."""
+        return self.store.formato_completo(self._cliente(), p, config["micro_formats"].get(self.formatos.get(p, ""), {}))
+
+    def _alerta_ficha(self, p, f):
+        k = (p, (f or {}).get("codigo"), len(self.store.ajustes.get("fichas_ok", [])), len(self.store.fichas))
+        if k not in self._alertas:
+            try:
+                self._alertas[k] = C.alerta_ficha(self.store, self._cliente(), p, f)
+            except Exception:
+                self._alertas[k] = ""
+        return self._alertas[k]
+
+    def _limites_distintos(self, p):
+        """Límites de calidad que no son los de la ficha asignada (la ficha o sus límites cambiaron después)."""
+        f, c = self.store.ficha_de(p), self.calidad.get(p)
+        if not f or not c or c.get("limites_ok") == f["codigo"]:
+            return []
+        return C.limites_distintos(c, f, calidad_desde_ficha(f, {})[0])
+
+    def actualizar_limites(self, productos, parent=None):
+        """Pone los límites de la ficha vigente, conservando los resultados y lo cambiado a mano solo para este COA."""
+        avisos = []
+        for p in productos:
+            c, f = self.calidad[p], self.store.ficha_de(p)
+            nueva, perdidos = calidad_desde_ficha(f, {o["parametro"]: o.get("resultado") for o in c["orden"]})
+            propios = {o["parametro"]: o["solo_coa"] for o in c["orden"] if o.get("solo_coa")}
+            for o in nueva["orden"]:
+                if o["parametro"] in propios:
+                    o["limite"] = o["solo_coa"] = propios[o["parametro"]]
+            for x in nueva["filas"]:
+                x["limite"] = propios.get(x["parametro"], x["limite"])
+            for k, n in (("brix", "°Brix"), ("ph", "pH")):
+                nueva[k]["limite"] = propios.get(n, nueva[k]["limite"])
+            self.calidad[p] = nueva
+            if perdidos:
+                avisos.append(f"{p}: " + ", ".join(perdidos))
+        self._refrescar()
+        if avisos:
+            messagebox.showinfo("Límites actualizados", "La ficha no tiene estos parámetros, así que su resultado se quitó:\n• " +
+                                "\n• ".join(avisos), parent=parent or self)
+
+    def _avisar_limites(self):
+        """Al retomar: si la ficha cambió desde que se hizo la calidad, ofrece ponerla al día."""
+        malos = [p for p in self.productos if self._limites_distintos(p)]
+        if not malos:
+            return
+        det = "\n".join(f"• {p[:45]} ({self.store.ficha_de(p)['codigo']}): " + "; ".join(
+            f"{n}: {a or 'vacío'} → {b}" for n, a, b in self._limites_distintos(p)[:3]) for p in malos[:8])
+        if messagebox.askyesno("Límites de la ficha", "La ficha de estos productos, o sus límites, cambiaron desde que hiciste "
+                               f"la calidad:\n\n{det}\n\n¿Poner los límites de la ficha actual? Los resultados se conservan.\n\n"
+                               "Si eliges No, quedan los que tiene el borrador.", parent=self):
+            self.actualizar_limites(malos)
+        else:
+            for p in malos:
+                self.calidad[p]["limites_ok"] = self.store.ficha_de(p)["codigo"]
+            self._refrescar()
 
     def _doble_clic(self, event):
         """Doble clic sobre una celda abre lo de esa columna (lotes, ficha, formato, calidad o micro)."""
@@ -552,7 +731,7 @@ class TabCOANuevo(ttk.Frame):
                 "pl_path": self.pl_path, "productos": self.productos, "lotes": self.lotes,
                 "formatos": self.formatos, "calidad": self.calidad, "micro": self.micro,
                 "extras": [list(x) for x in self.extras], "opciones": self.opciones,
-                "sin_ficha": sorted(self.sin_ficha), "emitido": getattr(self, "_emitido", "")}
+                "sin_ficha": sorted(self.sin_ficha), "emitido": getattr(self, "_emitido", ""), "total_pl": self.total_pl}
 
     def _autoguardar(self):
         if self._cargando or not self.productos:
@@ -579,10 +758,11 @@ class TabCOANuevo(ttk.Frame):
                 self.pl_path = d.get("pl_path", "")
                 self.productos = list(d.get("productos", []))
                 self.formatos = dict(d.get("formatos", {}))
+                self.total_pl = d.get("total_pl")
             if solo_trabajo:
                 self._mezclar_lotes(d.get("lotes", {}))
                 self.formatos.update({p: f for p, f in d.get("formatos", {}).items()
-                                      if p in self.productos and f in config["micro_formats"]})
+                                      if p in self.productos and f in formatos_con_alias()})
             else:
                 self.lotes.update({p: l for p, l in d.get("lotes", {}).items() if p in self.productos})
             self.calidad = {p: c for p, c in d.get("calidad", {}).items() if p in self.productos}
@@ -607,33 +787,33 @@ class TabCOANuevo(ttk.Frame):
                                 "agrega Hepatitis A y Norovirus:\n\n" + "\n".join(f"• {p}" for p in pasados) +
                                 "\n\nLos lotes que ya tenían micro quedaron con 'Negative' en ambos. "
                                 "Confírmalo con el informe del laboratorio antes de emitir.", parent=self)
+        self._avisar_limites()
 
     @staticmethod
     def _texto_avance(estado, p):
-        cal, filas, mic, lotes = R.avance(estado, p, config["micro_formats"])
+        cal, filas, mic, lotes = R.avance(estado, p, formatos_con_alias())
         return f"{p[:48]}: calidad {f'{cal}/{filas}' if filas else 'sin datos'}, micro {mic}/{lotes} lotes"
 
     def _mezclar_lotes(self, lotes_borrador):
         """Al recuperar un borrador sobre un PL recién leído, los lotes del PL mandan.
-        Del borrador se toman los cambios hechos a mano solo si tiene exactamente los mismos lotes;
-        si el PL trae lotes que el borrador no tenía (por ejemplo, un borrador guardado con una
-        lectura incompleta), se usan los del PL y se avisa."""
-        distintos = []
-        for p, previos in lotes_borrador.items():
-            if p not in self.productos or not previos:
-                continue
-            actuales = self.lotes.get(p) or []
-            if not actuales:
-                self.lotes[p] = previos
-                continue
-            if sorted(str(l["lote"]) for l in previos) == sorted(str(l["lote"]) for l in actuales):
-                self.lotes[p] = previos
-            else:
-                distintos.append(p)
-        if distintos:
-            messagebox.showinfo(
-                "Borrador", "El PL trae lotes distintos a los del borrador en:\n• " + "\n• ".join(distintos) +
-                "\n\nSe usaron los lotes del PL. Calidad, micro y opciones sí se recuperaron.", parent=self)
+        Si algo difiere (lotes, cajas, kilos o fechas) se muestra y el usuario elige por producto."""
+        previos = {p: l for p, l in lotes_borrador.items() if l}
+        for p in self.productos:
+            if not self.lotes.get(p) and previos.get(p):
+                self.lotes[p] = previos[p]
+        difs = C.comparar_lotes(previos, self.lotes)
+        if not difs:
+            return
+        dlg = W.CompararDialog(self, difs, "Borrador", "PL recién leído", "El PL no trae lo mismo que el borrador. Puede ser un PL "
+                               "corregido, o un cambio que hiciste a mano en los lotes. Elige, por producto, qué queda "
+                               "(si no cambias nada, queda lo del PL). La calidad y la micro se recuperan igual.")
+        self.wait_window(dlg)
+        for p in previos:
+            if dlg.usar_nuevo is not None and p in dlg.productos and p not in dlg.usar_nuevo:
+                self.lotes[p] = previos[p]
+                if p not in self.productos:
+                    self.productos.append(p)
+                    self.formatos[p] = _detect_micro_format(self._cliente(), p)
 
     def abrir_borradores(self):
         dlg = BorradoresDialog(self)
@@ -664,6 +844,7 @@ class TabCOANuevo(ttk.Frame):
     def abrir_formatos(self):
         from coa_dialogs import MicroFormatEditor
         sel = self.tree.selection()
+        self._refrescar()
         actual = self.formatos.get(self.productos[int(sel[0])]) if sel else None
         self.wait_window(MicroFormatEditor(self, actual))
         if self.productos:
@@ -734,7 +915,7 @@ class TabCOANuevo(ttk.Frame):
 
         def ok():
             self.formatos[p] = v.get()                # los resultados ya digitados se conservan
-            R.completar_defecto(config["micro_formats"].get(v.get(), {}), self.micro.get(p))
+            R.completar_defecto(self._formato(p), self.micro.get(p))
             win.destroy()
             self._refrescar()
         ttk.Button(win, style="Accent.TButton", text="Aceptar", command=ok).pack(pady=10)
@@ -782,6 +963,7 @@ class TabCOANuevo(ttk.Frame):
             hist.setdefault((canonical_client(cli).lower().strip(), prod, lote), rec)
         dlg = MicrobiologyInputDialog(self.root, prods_lotes, dict(self.formatos), cliente, hist,
                                       existing_results=self.micro, texto_ok="✔ Aceptar",
+                                      completar=lambda p, f: self.store.formato_completo(self._cliente(), p, f),
                                       producto_inicial=(self.productos[int(self.tree.selection()[0])]
                                                         if self.tree.selection() else None))
         self.root.wait_window(dlg)
@@ -817,6 +999,63 @@ class TabCOANuevo(ttk.Frame):
         os.makedirs(destino, exist_ok=True)
         return destino
 
+    # ------------------------------------------------------------ revisión final
+    def _revision_final(self, info, fecha):
+        """Muestra todo lo que hay que mirar antes de emitir. None = volver a corregir."""
+        generales, registro = [], []
+        try:
+            registro = R.leer_registro()
+        except Exception as e:
+            generales.append(f"No se pudo leer Registro_COAs.xlsx ({e}): los N° de COA podrían repetirse. Si está dañado, repónlo "
+                             "desde ☰ Más → Respaldos.")
+        if self._cuadre():
+            generales.append(self._cuadre() + " Revisa los lotes, o que no falte un producto.")
+        faltan = [n for k, n in (("cliente", "Cliente"), ("embarque", "N° embarque")) if not info.get(k)]
+        if faltan:
+            generales.append(f"Falta: {', '.join(faltan)}.")
+        manual = not info["embarque"]
+        prefijo = "COA-" + (info["embarque"].replace("E-", "E") or fecha.strftime("M%y%m%d"))
+
+        def calcular():
+            est = self._estado()
+            nums = C.numerar(registro, prefijo, self.productos, manual=manual, cliente=info["cliente"], po=info["po"])
+            out = []
+            for p in self.productos:
+                f = self.store.ficha_de(p)
+                m = armar_modelo(self.store, est, p, nums[p]["base"], fecha)
+                dist = self._limites_distintos(p)
+                obs = C.revisar_producto(
+                    self.store, m, producto=p, ficha=f, sin_ficha=p in self.sin_ficha, formato=self._formato(p),
+                    formato_nombre=self.formatos.get(p, ""), calidad=self.calidad.get(p), micro=self.micro.get(p),
+                    opciones=self.opciones.get(p), distintos=dist)
+                copias = C.leer_emitidos(nums[p]["anterior"]) if nums[p]["anterior"] else []
+                out.append({"producto": p, "ficha": f["codigo"] if f else "—", "obs": obs, "modelo": m, "num": nums[p],
+                            "distintos": dist, "cambios": C.diferencias(copias[0]["modelo"], m) if copias else None})
+            return out
+        dlg = W.RevisionDialog(self, calcular, generales)
+        self.wait_window(dlg)
+        return dlg.resultado
+
+    def _escribir(self, m, base):
+        """PDF y Word a la vez: se arman aparte y solo entonces se reemplazan, para que nunca queden distintos."""
+        partes = []
+        try:
+            for ext, si, hacer in ((".docx", self.var_docx.get(), D.generar_docx), (".pdf", self.var_pdf.get(), D.generar_pdf)):
+                if si:
+                    if os.path.exists(base + ext):
+                        with open(base + ext, "r+b"):      # abierto en Word o Acrobat: avisa antes de tocar nada
+                            pass
+                    tmp = f"{base}.tmp{ext}"
+                    partes.append((tmp, base + ext))
+                    hacer(m, tmp)
+            for tmp, final in partes:
+                os.replace(tmp, final)
+            return [final for _, final in partes]
+        finally:
+            for tmp, _ in partes:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+
     # ------------------------------------------------------------ generar
     def generar(self):
         if not self.productos:
@@ -824,40 +1063,6 @@ class TabCOANuevo(ttk.Frame):
             return
         if not (self.var_pdf.get() or self.var_docx.get()):
             messagebox.showinfo("Generar", "Marca PDF, Word o ambos.", parent=self)
-            return
-        sin_ficha = [p for p in self.productos if not self.store.ficha_de(p) and p not in self.sin_ficha]
-        if sin_ficha:
-            messagebox.showwarning("Generar", "Falta elegir la ficha de:\n• " + "\n• ".join(sin_ficha), parent=self)
-            return
-        sin_lotes = [p for p in self.productos if not self.lotes.get(p)]
-        if sin_lotes:
-            messagebox.showwarning("Generar", "Falta ingresar los lotes de:\n• " + "\n• ".join(sin_lotes),
-                                   parent=self)
-            return
-        avisos = []
-        for p in self.productos:
-            orden = [o for o in (self.calidad.get(p) or {}).get("orden", []) if o.get("parametro")]
-            vacios = [o["parametro"] for o in orden if not str(o.get("resultado") or "").strip()]
-            if len(vacios) == len(orden):
-                avisos.append(f"• {p[:45]}: sin resultados de calidad")
-            elif vacios:
-                avisos.append(f"• {p[:45]}: calidad sin {', '.join(vacios)} (no saldrán en el COA)")
-            fmt = config["micro_formats"].get(self.formatos.get(p, ""), {})
-            por_falta = {}
-            exigidos = R.faltan_micro(fmt, {})
-            for l in self.lotes[p]:
-                r = self.micro.get(p, {}).get(l["lote"], {})
-                faltan = R.faltan_micro(fmt, r)
-                if faltan and faltan == exigidos and R._con_dato(r):
-                    faltan = ["NINGÚN resultado digitado (los «Negative» y «<10» son los que vienen por defecto)"]
-                if faltan:
-                    por_falta.setdefault(", ".join(faltan), []).append(l["lote"])
-            for faltan, lotes in por_falta.items():
-                avisos.append(f"• {p[:45]}: micro {'con' if faltan.startswith('NING') else 'sin'} {faltan} "
-                              f"en lote {', '.join(lotes)}")
-        if avisos and not messagebox.askyesno(
-                "Datos incompletos", "\n".join(avisos[:15]) + (f"\n… y {len(avisos) - 15} más" if len(avisos) > 15 else "")
-                + "\n\n¿Generar de todos modos?", parent=self, default="no", icon="warning"):
             return
         try:
             fecha = datetime.strptime(self.var_fecha.get().strip(), "%d-%m-%Y")
@@ -876,6 +1081,9 @@ class TabCOANuevo(ttk.Frame):
                 fecha = datetime(hoy.year, hoy.month, hoy.day)
                 self.var_fecha.set(f"{fecha:%d-%m-%Y}")
         info = {k: v.get().strip() for k, v in self.vars_emb.items()}
+        eleccion = self._revision_final(info, fecha)
+        if not eleccion:
+            return
         try:
             destino = self._carpeta_destino(info)
         except OSError as e:
@@ -884,59 +1092,64 @@ class TabCOANuevo(ttk.Frame):
         if not destino:
             return
         hechos, errores, registros = [], [], []
-        emb_corto = info["embarque"].replace("E-", "E") or fecha.strftime("M%y%m%d")
-        nombres = {p: _limpio(" ".join(x for x in ("COA", info["embarque"], p) if x)) for p in self.productos}
-        revs = {p: R.siguiente_revision(destino, nombres[p]) for p in self.productos}
-        if any(r > 1 for r in revs.values()):
+        mismo = eleccion["modo"] == "mismo"
+        nombres = {f["producto"]: _limpio(" ".join(x for x in ("COA", info["embarque"], f["producto"]) if x))
+                   for f in eleccion["filas"]}
+        # Archivos en la carpeta que el registro no conoce (de otro PC, o de antes de que existiera)
+        sueltos = [p for f in eleccion["filas"] for p in [f["producto"]]
+                   if not f["num"]["rev"] and R.siguiente_revision(destino, nombres[p]) > 1]
+        if sueltos:
             resp = messagebox.askyesnocancel(
-                "Reemisión", "Ya existe un COA de este embarque en la carpeta.\n\n"
-                "Sí = emitir una revisión nueva (Rev02, Rev03…) que indica a cuál reemplaza.\n"
-                "No = sobrescribir el archivo anterior.\nCancelar = no generar.", parent=self)
+                "Reemisión", "En la carpeta ya hay un COA de estos productos que no está en el registro:\n• " + "\n• ".join(sueltos) +
+                "\n\nSí = emitir una revisión nueva que lo reemplaza.\nNo = sobrescribir el archivo.\nCancelar = no generar.",
+                parent=self)
             if resp is None:
                 return
-            if resp is False:
-                revs = {p: max(1, r - 1) for p, r in revs.items()}
-        for i, p in enumerate(self.productos, 1):
+        est = self._estado()
+        for f in eleccion["filas"]:
+            p, num = f["producto"], f["num"]
+            en_carpeta = R.siguiente_revision(destino, nombres[p])
+            if num["rev"]:
+                rev = num["rev"] if mismo else max(num["rev"] + 1, en_carpeta)
+                anterior = num["anterior"]
+            else:
+                rev = en_carpeta if p in sueltos and resp else max(1, en_carpeta - 1)
+                anterior = C.numero(num["base"], rev - 1)
             try:
-                ficha = self.store.ficha_de(p)
-                fmt_nombre = self.formatos.get(p, "")
-                fmt = config["micro_formats"].get(fmt_nombre, {"tipo": "simple", "parametros": []})
-                cal = self.calidad.get(p) or {"filas": [], "brix": {}, "ph": {}}
-                m = D.construir_modelo(
-                    store=self.store, info=info, producto=p, lotes=self.lotes[p], ficha=ficha,
-                    formato_nombre=fmt_nombre, formato=fmt, micro_resultados=self.micro.get(p, {}),
-                    calidad=cal["filas"], brix=cal["brix"], ph=cal["ph"],
-                    coa_no=f"COA-{emb_corto}-{i:02d}" + (f"-R{revs[p]:02d}" if revs[p] > 1 else ""),
-                    fecha_emision=fecha, extras=self.extras,
-                    nota_mix=cal.get("nota_mix", False))
-                aplicar_opciones(m, self.opciones.get(p))
-                if revs[p] > 1:
-                    base_no = f"COA-{emb_corto}-{i:02d}"
-                    m["reemplaza"] = base_no + (f"-R{revs[p] - 1:02d}" if revs[p] > 2 else "")
-                nombre = nombres[p] + (f" Rev{revs[p]:02d}" if revs[p] > 1 else "")
-                if self.var_pdf.get():
-                    hechos.append(D.generar_pdf(m, os.path.join(destino, nombre + ".pdf")))
-                if self.var_docx.get():
-                    hechos.append(D.generar_docx(m, os.path.join(destino, nombre + ".docx")))
+                m = armar_modelo(self.store, est, p, C.numero(num["base"], rev), fecha)
+                if rev > 1:
+                    m["reemplaza"] = C.numero(num["base"], rev - 1) if mismo or not num["rev"] else anterior
+                nombre = nombres[p] + (f" Rev{rev:02d}" if rev > 1 else "")
+                salidas = self._escribir(m, os.path.join(destino, nombre))
+                hechos += salidas
+                try:
+                    C.guardar_emitido(m, os.path.join(destino, nombre))
+                except OSError:
+                    import logging
+                    logging.error("No se pudo guardar la copia de lo emitido", exc_info=True)
                 registros.append({
                     "Fecha emisión": fecha.strftime("%d-%m-%Y") + datetime.now().strftime(" %H:%M"),
-                    "N° COA": m["coa_no"], "Revisión": f"{revs[p]:02d}", "Reemplaza a": m.get("reemplaza", ""),
+                    "N° COA": m["coa_no"], "Revisión": f"{rev:02d}", "Reemplaza a": m.get("reemplaza", ""),
                     "Cliente": info.get("cliente", ""), "Embarque": info.get("embarque", ""), "PO": info.get("po", ""),
                     "Producto": p, "Ficha": m.get("ficha", "") or "Sin ficha",
                     "Lotes": ", ".join(l["lote"] for l in self.lotes[p]), "N° lotes": len(self.lotes[p]),
                     "Cajas": D._miles(m["cajas"]), "Kg netos": D._miles(m["neto"]),
                     "Archivo": os.path.join(destino, nombre), "Emitido por": R.usuario(),
-                    "Origen": "PL" if self.pl_path else "Manual"})
+                    "Origen": "PL" if self.pl_path else "Manual",
+                    "Motivo": (("Mismo número, archivos reemplazados. " if mismo else "") + eleccion["motivo"]).strip()
+                    if num["rev"] else "",
+                    "Fuera de límite": "; ".join(f"{n}{f' {lote}' if lote else ''}: {v} ({lim})"
+                                                 for n, lote, v, lim in C.excesos(m))})
                 for l in self.lotes[p]:
                     vals = self.micro.get(p, {}).get(l["lote"], {})
                     if any(str(v).strip() for v in vals.values()):
                         try:
                             save_micro_history_record(canonical_client(info["cliente"]), p, l["lote"], vals,
-                                                      config, fmt_nombre)
+                                                      config, self.formatos.get(p, ""))
                         except Exception:
                             pass
             except PermissionError:
-                errores.append(f"{p[:40]}: el archivo está abierto en otro programa")
+                errores.append(f"{p[:40]}: el archivo está abierto en otro programa. Ciérralo y vuelve a generarlo")
             except Exception as e:
                 import logging
                 import traceback
@@ -977,8 +1190,21 @@ class TabCOANuevo(ttk.Frame):
             self.lbl_estado.configure(text="")
 
 
+def limpiar_opciones(op):
+    """Opciones guardadas antes de la v4.2: traían todas las specs, también las que nadie tocó.
+
+    Una spec vacía de esa época no fue decisión de nadie (la ventana no la conocía), así que se descarta.
+    """
+    if not op or op.get("v") == 2:
+        return op or {}
+    op = dict(op, micro={k: {a: b for a, b in d.items() if not (a == "spec" and not str(b).strip())}
+                         for k, d in op.get("micro", {}).items()})
+    return op
+
+
 def aplicar_opciones(m, op):
     """Aplica al modelo lo elegido en 'Opciones COA' (pesticidas, organoléptico, specs micro)."""
+    op = limpiar_opciones(op)
     if not op:
         return m
     pe = op.get("pesticidas", {})
@@ -1346,7 +1572,7 @@ class BorradoresDialog(tk.Toplevel):
         _atajos_lista(self, e, self.tv, self._ok)
 
     def _leer(self):
-        f = config["micro_formats"]
+        f = formatos_con_alias()
         self.lista, self.respaldos = R.listar_borradores(f), R.listar_borradores(f, anteriores=True)
         for _, r in self.lista:                       # si el borrador perdió la marca, la da el registro
             r["emitido"] = r["emitido"] or self.emitidos.get(r["embarque"].strip(), "")
@@ -1484,10 +1710,11 @@ class RegistroDialog(tk.Toplevel):
     """COAs emitidos: buscar, ordenar y abrir el archivo sin pasar por el Excel."""
 
     COLS = (("Fecha emisión", 135), ("N° COA", 130), ("Revisión", 60), ("Cliente", 170), ("Embarque", 85),
-            ("PO", 85), ("Producto", 260), ("Ficha", 65), ("Lotes", 130), ("Cajas", 60))
+            ("PO", 85), ("Producto", 260), ("Ficha", 65), ("Lotes", 130), ("Cajas", 60), ("Motivo", 120))
 
     def __init__(self, parent):
         super().__init__(parent)
+        self.store = parent.store
         self.title("Registro de COAs emitidos")
         self.transient(parent)
         self.grab_set()
@@ -1514,6 +1741,7 @@ class RegistroDialog(tk.Toplevel):
         bb.pack(fill=tk.X, padx=12, pady=8)
         ttk.Button(bb, text="📄 Abrir COA", command=self._abrir_coa).pack(side=tk.LEFT)
         ttk.Button(bb, text="📁 Abrir carpeta", command=self._abrir_carpeta).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bb, text="🧾 Qué decía", command=self._que_decia).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(bb, text="📗 Abrir Excel del registro", command=lambda: _abrir(self, R.F_REGISTRO)).pack(side=tk.LEFT)
         ttk.Button(bb, text="Cerrar", command=self.destroy).pack(side=tk.RIGHT)
         _centrar(self, parent, 1180, 560)
@@ -1539,6 +1767,19 @@ class RegistroDialog(tk.Toplevel):
             messagebox.showinfo("Registro", "Selecciona un COA de la lista.", parent=self)
             return None
         return os.path.normpath(self.filas[int(sel[0])]["Archivo"])
+
+    def _que_decia(self):
+        if not self._archivo():
+            return
+        f = self.filas[int(self.tv.selection()[0])]
+        copias = C.leer_emitidos(f["N° COA"])
+        if not copias:
+            messagebox.showinfo("Registro", "No hay copia de los datos de este COA: se guardan desde la versión 4.2.\n\n"
+                                "Lo que decía está en su PDF.", parent=self)
+            return
+        d = R.leer_borrador(R.clave_borrador(f["Embarque"], [f["Producto"]]))
+        p = next((x for x in (d or {}).get("productos", []) if C.clave_num(x) == C.clave_num(f["Producto"])), None)
+        self.wait_window(W.EmitidoDialog(self, f["N° COA"], copias, armar_modelo(self.store, d, p) if p else None))
 
     def _abrir_coa(self):
         base = self._archivo()
@@ -1689,6 +1930,10 @@ class CalidadDialog(tk.Toplevel):
         self.store, self.ficha, self.producto = store, ficha, producto
         self.resultado = None
         self.nota_mix = bool((previo or {}).get("nota_mix"))
+        # De qué ficha son los límites y cuál estaba asignada: sirve para avisar si después cambia
+        self.origen = {k: (previo or {}).get(k) for k in ("ficha", "ficha_asignada", "limites_ok")} if (previo or {}).get("orden") \
+            else {"ficha": (ficha or {}).get("codigo"), "ficha_asignada": (ficha or {}).get("codigo")}
+        self.asignada = (ficha or {}).get("codigo")
         ttk.Label(self, text=producto, font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, padx=12, pady=(10, 0))
         self.lbl_ficha = ttk.Label(self, style="Nota.TLabel", wraplength=Z.px(820))
         self.lbl_ficha.pack(anchor=tk.W, padx=12, pady=(0, 6))
@@ -1770,6 +2015,7 @@ class CalidadDialog(tk.Toplevel):
         for f in self.filas:
             self._borrar(f)
         self.ficha = ficha
+        self.origen = {"ficha": ficha["codigo"], "ficha_asignada": self.asignada}
         self._cargar_ficha(ficha)
         self._texto_ficha()
         self._nav()
@@ -1849,7 +2095,8 @@ class CalidadDialog(tk.Toplevel):
     def _ceros(self):
         for f in self.filas:
             n = f["vn"].get().strip()
-            if not f["borrada"] and n and n.lower() not in ("°brix", "brix", "ph") and not f["vr"].get().strip():
+            if not f["borrada"] and n and n.lower() not in ("°brix", "brix", "ph") and not f["vr"].get().strip() \
+                    and C.tipo_limite(f["vl"].get()) not in ("rango", "minimo"):      # 0 no cumple '180 to 550'
                 f["vr"].set(self._cero_de(f))
 
     def _ok(self):
@@ -1895,7 +2142,8 @@ class CalidadDialog(tk.Toplevel):
             aviso = self.store.guardar_db()
             if aviso:
                 messagebox.showwarning("Base de fichas", aviso, parent=self)
-        self.resultado = {"filas": filas, "brix": brix, "ph": ph, "nota_mix": self.nota_mix, "orden": orden}
+        self.resultado = {"filas": filas, "brix": brix, "ph": ph, "nota_mix": self.nota_mix, "orden": orden,
+                          **{k: v for k, v in self.origen.items() if v}}
         self.destroy()
 
 
@@ -1920,6 +2168,8 @@ class OpcionesDialog(tk.Toplevel):
         # --- pesticidas
         fp = ttk.Frame(nb)
         nb.add(fp, text="  Pesticidas  ")
+        libre = store.texto_pesticidas(cliente, ficha, producto) == r.get("texto_pesticidas_free")
+        self.pest_base = ("free" if libre else "mrl", store.texto_pesticidas(cliente, ficha, producto).strip())
         organico_def = bool(ficha and ficha.get("organico")) or "organic" in S.fold(producto)
         pp = prev.get("pesticidas", {})
         self.v_incluir = tk.BooleanVar(value=pp.get("incluir", True))
@@ -1959,27 +2209,22 @@ class OpcionesDialog(tk.Toplevel):
         mb.pack(fill=tk.X, padx=10)
         for i, t in enumerate(("Imprimir", "Columna (nombre)", "Especificación", "Origen")):
             ttk.Label(mb, text=t, font=("Segoe UI", 8, "bold")).grid(row=0, column=i, sticky=tk.W, padx=3)
-        from coa3_specs import clave_std_param
         fmt = config.get("micro_formats", {}).get(formato_nombre, {})
-        pm = prev.get("micro", {})
-        self.micro = {}
-        params = list(fmt.get("parametros", []))
-        claves = {p["clave"] for p in params}
-        for ex in store.parametros_extra(cliente, producto):
-            if ex["clave"] not in claves:
-                params.append({"clave": ex["clave"], "nombre": ex["nombre"]})
-        for i, p in enumerate(params, 1):
-            k = clave_std_param(p)
-            spec, origen = store.spec_micro(cliente, ficha, k)
+        pm = limpiar_opciones(prev).get("micro", {})
+        self.micro, self.base = {}, {}
+        for i, p in enumerate(D.columnas_micro(store, cliente, producto, ficha, formato_nombre, fmt), 1):
+            spec, origen = p["spec"], p["origen"]
             pv = pm.get(p["clave"], {})
             vi = tk.BooleanVar(value=pv.get("incluir", True))
-            vn = tk.StringVar(value=pv.get("titulo") or D.encabezado_col({"nombre": p["nombre"], "clave_std": k,
-                                                                         "spec": spec, "origen": origen}))
+            self.base[p["clave"]] = (D.encabezado_col(p), spec)
+            vn = tk.StringVar(value=pv.get("titulo") or D.encabezado_col(p))
             vs = tk.StringVar(value=pv.get("spec", spec))
             ttk.Checkbutton(mb, variable=vi).grid(row=i, column=0)
             ttk.Entry(mb, textvariable=vn, width=22).grid(row=i, column=1, padx=3, pady=1)
             ttk.Entry(mb, textvariable=vs, width=36).grid(row=i, column=2, padx=3, pady=1)
-            ttk.Label(mb, text=origen[:40], style="Nota.TLabel").grid(row=i, column=3, sticky=tk.W, padx=3)
+            cambiada = "spec" in pv and pv["spec"] != spec
+            ttk.Label(mb, text=f"Cambiada a mano (era {spec or 'vacía'})"[:52] if cambiada else origen[:40],
+                      style="Aviso.TLabel" if cambiada else "Nota.TLabel").grid(row=i, column=3, sticky=tk.W, padx=3)
             self.micro[p["clave"]] = (vi, vn, vs)
 
         bb = ttk.Frame(self)
@@ -2006,14 +2251,27 @@ class OpcionesDialog(tk.Toplevel):
         self.org.append(item)
 
     def _ok(self):
-        self.resultado = {
-            "pesticidas": {"incluir": self.v_incluir.get(), "tipo": self.v_tipo.get(),
-                           "texto": self.v_texto.get().strip()},
-            "organoleptico": [[p.get().strip(), t.get().strip()] for p, t, borrada in self.org
-                              if not borrada and p.get().strip()],
-            "micro": {k: {"incluir": vi.get(), "titulo": vn.get().strip(), "spec": vs.get().strip()}
-                      for k, (vi, vn, vs) in self.micro.items()},
-        }
+        # Solo se guarda lo que cambió: lo demás sigue a la ficha y a las reglas aunque cambien después
+        r = self.store.reglas
+        res = {"v": 2, "micro": {}}
+        texto = self.v_texto.get().strip()
+        if not self.v_incluir.get() or (self.v_tipo.get(), texto) != self.pest_base:
+            res["pesticidas"] = {"incluir": self.v_incluir.get(), "tipo": self.v_tipo.get(), "texto": texto}
+        org = [[p.get().strip(), t.get().strip()] for p, t, borrada in self.org if not borrada and p.get().strip()]
+        if org != [[a.strip(), b.strip()] for a, b in r.get("organoleptico", [])]:
+            res["organoleptico"] = org
+        for k, (vi, vn, vs) in self.micro.items():
+            titulo, spec = self.base[k]
+            d = {}
+            if not vi.get():
+                d["incluir"] = False
+            if vn.get().strip() and vn.get().strip() != titulo:
+                d["titulo"] = vn.get().strip()
+            if vs.get().strip() != spec.strip():
+                d["spec"] = vs.get().strip()
+            if d:
+                res["micro"][k] = d
+        self.resultado = res
         self.destroy()
 
 

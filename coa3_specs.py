@@ -347,6 +347,22 @@ class Store:
             out.append(p)
         return out
 
+    def formato_completo(self, cliente, producto, formato):
+        """El formato micro más los parámetros que una regla agrega a este cliente y producto.
+
+        Es la lista que se muestra, se exige y se imprime: lo que sale en el COA siempre se vio en pantalla.
+        """
+        fmt = dict(formato or {})
+        params = list(fmt.get("parametros", []))
+        claves = {p["clave"] for p in params} | {clave_std_param(p) for p in params}
+        for x in self.parametros_extra(cliente, producto) if params else []:
+            if x["clave"] not in claves and x.get("clave_std") not in claves:
+                params.append({"nombre": x["nombre"], "clave": x["clave"], "defecto": x.get("resultado", ""),
+                               "spec": x.get("spec", ""), "ingresar": False, "n_series": False, "sinonimos": "",
+                               "por_regla": True})
+        fmt["parametros"] = params
+        return fmt
+
     def texto_pesticidas(self, cliente, ficha, producto=""):
         cli = fold(cliente)
         org = bool(ficha and ficha.get("organico")) or bool(re.search(r"\borganic\b", fold(producto)))
