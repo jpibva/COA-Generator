@@ -202,12 +202,13 @@ FMT = {"tipo": "simple", "parametros": [{"clave": "TPC", "nombre": "TPC", "ingre
 def test_micro_completa_no_cuenta_valores_por_defecto():
     import coa3_registro as R
     assert R.faltan_micro(FMT, {"TPC": "", "Salm": "Negative"}) == ["TPC"]
-    assert R.faltan_micro(FMT, {"TPC": "200"}) == []
+    assert R.faltan_micro(FMT, {"TPC": "200", "Salm": "Negative"}) == []
+    assert R.faltan_micro(FMT, {"TPC": "200"}) == ["Salmonella"] and R.faltan_micro(FMT, {}) == ["TPC"]
     serie = {"tipo": "n_series", "parametros": [{"clave": "TPC", "nombre": "TPC", "ingresar": True, "n_series": True}]}
     assert R.faltan_micro(serie, {f"TPC_n{i}": "10" for i in range(1, 4)}) == ["TPC (3 de 5)"]
     est = {"productos": ["P"], "lotes": {"P": [{"lote": "1"}, {"lote": "2"}]}, "formatos": {"P": "F"},
            "calidad": {"P": {"orden": [{"parametro": "Stem", "resultado": "0"}, {"parametro": "pH", "resultado": ""}]}},
-           "micro": {"P": {"1": {"TPC": "200"}, "2": {"TPC": "", "Salm": "Negative"}}}}
+           "micro": {"P": {"1": {"TPC": "200", "Salm": "Negative"}, "2": {"TPC": "", "Salm": "Negative"}}}}
     assert R.avance(est, "P", {"F": FMT}) == (1, 2, 1, 2)
 
 
@@ -272,3 +273,16 @@ def test_lotes_con_letras():
     fila = lambda lote: {"producto": "P", "lote": lote, "cantidad": "5", "fecha_produccion": "23/11/2026"}
     assert [(x["lote"], x["cajas"]) for x in D.agrupar_lotes([fila("63071-1"), fila("63071-2"), fila("12316VAL")], "P")] == [
         ("12316VAL", 5), ("63071", 10)]
+
+
+def test_sysco_lleva_hepatitis_y_norovirus():
+    import coa3_registro as R
+    from coa_detect import _detect_micro_format
+    from coa_formats import DEFAULT_MICRO_FORMATS as F
+    assert _detect_micro_format("SYSCO MERCHANDISING AND SUPPLY", "BLACKBERRIES SYSCO 2X5LB") == "Sysco"
+    claves = [p["clave"] for p in F["Sysco"]["parametros"]]
+    assert claves == [p["clave"] for p in F["Estándar"]["parametros"]] + ["HepA", "Norovirus"]
+    lotes = {"12316VAL": {"TPC": "2800", "Salmonella": "Absence"}, "2": {}}
+    R.completar_defecto(F["Sysco"], lotes)
+    assert lotes["12316VAL"]["HepA"] == lotes["12316VAL"]["Norovirus"] == "Negative"
+    assert lotes["12316VAL"]["Salmonella"] == "Absence" and lotes["2"] == {}

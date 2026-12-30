@@ -1,5 +1,7 @@
 """Ventanas secundarias: microbiología, editores de formatos y selector de productos."""
 
+import copy
+import re
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -567,199 +569,332 @@ class MicrobiologyInputDialog(tk.Toplevel):
 # ============================================================
 
 class MicroFormatEditor(tk.Toplevel):
-    def __init__(self, parent):
+    """Crear, copiar, pegar y editar formatos de microbiología."""
+
+    _copiado = None      # (nombre, formato) copiado con Ctrl+C
+    _params = None       # (nombre de origen, [parámetros]) marcados para llevar a otro formato
+    COLS = (("nombre", "Nombre parámetro", 24), ("clave", "Clave", 12), ("defecto", "Por defecto", 11),
+            ("spec", "Spec si la ficha no la trae", 20), ("ingresar", "Se digita", 0), ("n_series", "n=5", 0),
+            ("sinonimos", "Sinónimos (con coma)", 24))
+
+    def __init__(self, parent, inicial=None):
         super().__init__(parent)
-        self.title("Editor de Formatos Microbiológicos")
-        self.geometry(f"{Z.px(960)}x{Z.px(600)}")
-        self.resizable(True, True)
-        self.transient(parent)
+        self.title("Formatos de microbiología")
+        w, h = min(Z.px(1180), self.winfo_screenwidth() - 40), min(Z.px(640), self.winfo_screenheight() - 100)
+        self.geometry(f"{w}x{h}+{(self.winfo_screenwidth() - w) // 2}+{max(0, (self.winfo_screenheight() - h) // 2 - 30)}")
+        self.transient(parent.winfo_toplevel())
         self.grab_set()
+        self.param_rows, self._actual, self._limpio = [], None, None
         self._build_ui()
+        nombres = list(config["micro_formats"])
+        if nombres:
+            self._abrir(inicial if inicial in nombres else nombres[0])
+        self.protocol("WM_DELETE_WINDOW", self._cerrar)
+        self.bind("<Escape>", lambda e: self._cerrar())
+        self.bind("<Control-s>", lambda e: self._save())
 
+    # ------------------------------------------------------------ ventana
     def _build_ui(self):
-        main = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
-        main.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        abajo = ttk.Frame(self)
+        abajo.pack(side=tk.BOTTOM, fill=tk.X, padx=12, pady=(4, 10))
+        self.slbl = ttk.Label(abajo, text="", style="Ok.TLabel")
+        self.slbl.pack(side=tk.LEFT)
+        ttk.Button(abajo, text="💾 Guardar formato", style="Accent.TButton", command=self._save).pack(side=tk.RIGHT)
+        ttk.Button(abajo, text="Cerrar", command=self._cerrar).pack(side=tk.RIGHT, padx=6)
 
-        left = ttk.Frame(main, width=200)
-        main.add(left, weight=1)
-        ttk.Label(left, text="Formatos:", font=("Segoe UI", 10, 'bold')).pack(anchor=tk.W)
-        lb_frame = ttk.Frame(left)
-        lb_frame.pack(fill=tk.BOTH, expand=True)
-        self.listbox = tk.Listbox(lb_frame, width=22, height=18, selectmode=tk.SINGLE)
-        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        lb_scroll = ttk.Scrollbar(lb_frame, orient="vertical", command=self.listbox.yview)
-        lb_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self.listbox.config(yscrollcommand=lb_scroll.set)
-        self.listbox.bind("<<ListboxSelect>>", self._on_select)
+        left = ttk.Frame(self)
+        left.pack(side=tk.LEFT, fill=tk.Y, padx=(12, 8), pady=(10, 0))
+        ttk.Label(left, text="Formatos", font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, pady=(0, 4))
         bf = ttk.Frame(left)
-        bf.pack(fill=tk.X, pady=5)
-        ttk.Button(bf, text="+ Nuevo",  command=self._new,   width=7).pack(side=tk.LEFT, padx=1)
-        ttk.Button(bf, text="Borrar",   command=self._delete,width=7).pack(side=tk.LEFT, padx=1)
-        ttk.Button(bf, text="Subir",    command=self._move_up,  width=6).pack(side=tk.LEFT, padx=1)
-        ttk.Button(bf, text="Bajar",    command=self._move_down,width=6).pack(side=tk.LEFT, padx=1)
-        ttk.Button(bf, text="A-Z", command=self._sort_az, width=5).pack(side=tk.LEFT, padx=1)
+        bf.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
+        botones = (("📄 Copiar", self._copiar), ("📋 Pegar", self._pegar), ("⧉ Duplicar", self._duplicar),
+                   ("+ Nuevo", self._new), ("🗑 Borrar", self._delete), ("A-Z", self._sort_az),
+                   ("▲ Subir", lambda: self._mover(-1)), ("▼ Bajar", lambda: self._mover(1)))
+        for i, (t, f) in enumerate(botones):
+            ttk.Button(bf, text=t, command=f).grid(row=i // 3, column=i % 3, sticky="ew", padx=1, pady=1)
+        for c in range(3):
+            bf.columnconfigure(c, weight=1)
+        lb = ttk.Frame(left)
+        lb.pack(fill=tk.BOTH, expand=True)
+        self.listbox = tk.Listbox(lb, width=30, height=8, selectmode=tk.SINGLE, exportselection=False, activestyle="none")
+        sb = ttk.Scrollbar(lb, orient="vertical", command=self.listbox.yview)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.listbox.config(yscrollcommand=sb.set)
+        self.listbox.bind("<<ListboxSelect>>", self._on_select)
+        for tecla, f in (("c", self._copiar), ("v", self._pegar), ("d", self._duplicar)):
+            for t in (tecla, tecla.upper()):
+                self.listbox.bind(f"<Control-{t}>", lambda e, f=f: (f(), "break")[1])
+        self.listbox.bind("<Delete>", lambda e: self._delete())
 
-        right = ttk.Frame(main)
-        main.add(right, weight=4)
-
+        right = ttk.Frame(self)
+        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 12), pady=(10, 0))
         top = ttk.Frame(right)
-        top.pack(fill=tk.X, pady=5)
-        ttk.Label(top, text="Nombre:").grid(row=0, column=0, sticky=tk.W, padx=5)
-        self.nombre_var = tk.StringVar()
-        ttk.Entry(top, textvariable=self.nombre_var, width=22).grid(row=0, column=1, padx=5)
-        ttk.Label(top, text="Tipo:").grid(row=0, column=2, sticky=tk.W, padx=5)
-        self.tipo_var = tk.StringVar(value="simple")
-        ttk.Combobox(top, textvariable=self.tipo_var,
-                     values=["simple", "camerican", "n_series"],
-                     state="readonly", width=12).grid(row=0, column=3, padx=5)
-        ttk.Label(top, text="Descripción:").grid(row=1, column=0, sticky=tk.W, padx=5, pady=5)
-        self.desc_var = tk.StringVar()
-        ttk.Entry(top, textvariable=self.desc_var, width=55).grid(row=1, column=1, columnspan=3, padx=5)
+        top.pack(fill=tk.X, pady=(0, 6))
+        self.nombre_var, self.desc_var, self.tipo_var = tk.StringVar(), tk.StringVar(), tk.StringVar(value="simple")
+        ttk.Label(top, text="Nombre:").grid(row=0, column=0, sticky=tk.E, padx=(0, 5))
+        self.e_nombre = ttk.Entry(top, textvariable=self.nombre_var, width=34)
+        self.e_nombre.grid(row=0, column=1, sticky=tk.W)
+        ttk.Label(top, text="Tipo:").grid(row=0, column=2, sticky=tk.E, padx=(14, 5))
+        ttk.Combobox(top, textvariable=self.tipo_var, values=["simple", "camerican", "n_series"], state="readonly",
+                     width=12).grid(row=0, column=3, sticky=tk.W)
+        ttk.Label(top, text="Descripción:").grid(row=1, column=0, sticky=tk.E, padx=(0, 5), pady=4)
+        ttk.Entry(top, textvariable=self.desc_var, width=66).grid(row=1, column=1, columnspan=3, sticky=tk.W)
 
-        # Encabezados columnas
-        hdr = ttk.Frame(right)
-        hdr.pack(fill=tk.X, padx=5)
-        for i, (h, w) in enumerate([("Nombre parámetro",16),("Clave",10),
-                                      ("Defecto",10),("Ingresar?",8),
-                                      ("N-series?",8),("Sinónimos (separados por coma)",28)]):
-            ttk.Label(hdr, text=h, font=("Segoe UI", 8, 'bold'), width=w).grid(row=0, column=i, padx=2)
-
-        # Canvas scroll para parámetros
+        pb = ttk.Frame(right)
+        pb.pack(side=tk.BOTTOM, fill=tk.X, pady=4)
+        ttk.Button(pb, text="+ Parámetro", command=self._add_row).pack(side=tk.LEFT)
+        ttk.Button(pb, text="📄 Copiar marcados", command=self._copiar_params).pack(side=tk.LEFT, padx=(12, 4))
+        self.b_pegar_p = ttk.Button(pb, text="📋 Pegar parámetros", command=self._pegar_params)
+        self.b_pegar_p.pack(side=tk.LEFT)
+        ttk.Label(pb, text="Marca filas con la casilla para llevarlas a otro formato.", style="Nota.TLabel").pack(
+            side=tk.LEFT, padx=10)
         cf = ttk.Frame(right)
-        cf.pack(fill=tk.BOTH, expand=True, padx=5)
-        self.pcanvas = tk.Canvas(cf, highlightthickness=0)
+        cf.pack(fill=tk.BOTH, expand=True)
+        self.pcanvas = tk.Canvas(cf, highlightthickness=0, height=60)
         sb = ttk.Scrollbar(cf, orient="vertical", command=self.pcanvas.yview)
         self.psf = ttk.Frame(self.pcanvas)
         self.psf.bind("<Configure>", lambda e: self.pcanvas.configure(scrollregion=self.pcanvas.bbox("all")))
         self.pcanvas.create_window((0, 0), window=self.psf, anchor="nw")
         self.pcanvas.configure(yscrollcommand=sb.set)
-        self.pcanvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
-        self.param_rows = []
+        self.pcanvas.pack(side="left", fill="both", expand=True)
 
-        pb = ttk.Frame(right)
-        pb.pack(fill=tk.X, padx=5, pady=3)
-        ttk.Button(pb, text="+ Agregar parámetro", command=self._add_row).pack(side=tk.LEFT)
-
-        sf2 = ttk.Frame(right)
-        sf2.pack(fill=tk.X, padx=5, pady=8)
-        ttk.Button(sf2, text="💾 Guardar formato", command=self._save).pack(side=tk.RIGHT)
-        self.slbl = ttk.Label(sf2, text="", style="Ok.TLabel")
-        self.slbl.pack(side=tk.LEFT)
-
+        def rueda(e):
+            if self.pcanvas.yview() != (0.0, 1.0):
+                self.pcanvas.yview_scroll(int(-e.delta / 120), "units")
+            return "break"
+        self.bind("<MouseWheel>", rueda)
         self._refresh_list()
 
-    def _refresh_list(self):
-        self.listbox.delete(0, tk.END)
-        for n in config["micro_formats"]:
-            self.listbox.insert(tk.END, n)
+    # ------------------------------------------------------------ datos
+    def _leer(self):
+        """El formato tal como está escrito en pantalla."""
+        params = []
+        for rv in self.param_rows:
+            p = {k: (v.get().strip() if isinstance(v.get(), str) else v.get()) for k, v in rv.items() if k != "marca"}
+            if not p["spec"]:
+                p.pop("spec")
+            if p["nombre"] or p["clave"]:
+                params.append(p)
+        return {"tipo": self.tipo_var.get(), "descripcion": self.desc_var.get(), "parametros": params}
 
-    def _on_select(self, event):
-        sel = self.listbox.curselection()
-        if not sel: return
-        name = self.listbox.get(sel[0])
-        fmt  = config["micro_formats"].get(name, {})
-        self.nombre_var.set(name)
+    def _mostrar(self, nombre, fmt, guardado=True):
+        self.nombre_var.set(nombre)
         self.tipo_var.set(fmt.get("tipo", "simple"))
         self.desc_var.set(fmt.get("descripcion", ""))
-        for w in self.psf.winfo_children(): w.destroy()
+        self._filas(fmt.get("parametros", []))
+        self._actual = nombre if guardado else None
+        self._limpio = (nombre, self._leer()) if guardado else None
+
+    def _filas(self, params):
+        for w in self.psf.winfo_children():
+            w.destroy()
         self.param_rows = []
-        for p in fmt.get("parametros", []):
+        for i, (_, titulo, _a) in enumerate(self.COLS):
+            ttk.Label(self.psf, text=titulo, font=("Segoe UI", 8, "bold"), style="Nota.TLabel").grid(
+                row=0, column=i + 1, sticky=tk.W, padx=3)
+        for p in params:
             self._add_row(p)
 
     def _add_row(self, param=None):
-        i  = len(self.param_rows)
-        rv = {
-            "nombre":   tk.StringVar(value=param.get("nombre",  "") if param else ""),
-            "clave":    tk.StringVar(value=param.get("clave",   "") if param else ""),
-            "defecto":  tk.StringVar(value=param.get("defecto", "") if param else ""),
-            "ingresar": tk.BooleanVar(value=param.get("ingresar", False) if param else False),
-            "n_series": tk.BooleanVar(value=param.get("n_series", False) if param else False),
-            "sinonimos":tk.StringVar(value=param.get("sinonimos","") if param else ""),
-        }
-        ttk.Entry(self.psf, textvariable=rv["nombre"],   width=17).grid(row=i, column=0, padx=2, pady=2)
-        ttk.Entry(self.psf, textvariable=rv["clave"],    width=10).grid(row=i, column=1, padx=2, pady=2)
-        ttk.Entry(self.psf, textvariable=rv["defecto"],  width=10).grid(row=i, column=2, padx=2, pady=2)
-        ttk.Checkbutton(self.psf, variable=rv["ingresar"]).grid(row=i, column=3, padx=2, pady=2)
-        ttk.Checkbutton(self.psf, variable=rv["n_series"]).grid(row=i, column=4, padx=2, pady=2)
-        ttk.Entry(self.psf, textvariable=rv["sinonimos"], width=28).grid(row=i, column=5, padx=2, pady=2)
-        ttk.Button(self.psf, text="✕", width=2,
-                   command=lambda r=rv: self._remove_row(r)).grid(row=i, column=6, padx=2)
+        param, i = param or {}, len(self.param_rows) + 1
+        rv = {"marca": tk.BooleanVar(value=False)}
+        ttk.Checkbutton(self.psf, variable=rv["marca"]).grid(row=i, column=0)
+        for c, (k, _, ancho) in enumerate(self.COLS, 1):
+            if ancho:
+                rv[k] = tk.StringVar(value=param.get(k, "") or "")
+                ttk.Entry(self.psf, textvariable=rv[k], width=ancho).grid(row=i, column=c, padx=2, pady=1)
+            else:
+                rv[k] = tk.BooleanVar(value=bool(param.get(k, False)))
+                ttk.Checkbutton(self.psf, variable=rv[k]).grid(row=i, column=c, padx=6)
+        ttk.Button(self.psf, text="✕", width=2, command=lambda: self._remove_row(rv)).grid(row=i, column=len(self.COLS) + 1)
         self.param_rows.append(rv)
 
     def _remove_row(self, rv):
-        self.param_rows.remove(rv)
-        for w in self.psf.winfo_children(): w.destroy()
-        temp = list(self.param_rows)
-        self.param_rows = []
-        for p in temp:
-            self._add_row({k: v.get() for k, v in p.items()})
+        self._filas([{k: v.get() for k, v in r.items()} for r in self.param_rows if r is not rv])
+
+    def _refresh_list(self, elegir=None):
+        self.listbox.delete(0, tk.END)
+        for i, n in enumerate(config["micro_formats"]):
+            self.listbox.insert(tk.END, n)
+            if n == elegir:
+                self.listbox.selection_set(i)
+                self.listbox.see(i)
+
+    def _avisar(self, texto, bien=True):
+        self.slbl.configure(text=texto, style="Ok.TLabel" if bien else "Aviso.TLabel")
+
+    def _sin_guardar(self):
+        if self._limpio is None:
+            return bool(self.param_rows)
+        return (self.nombre_var.get(), self._leer()) != self._limpio
+
+    def _puede_salir(self):
+        """Pregunta qué hacer con los cambios sin guardar. False = quedarse."""
+        if not self._sin_guardar():
+            return True
+        r = messagebox.askyesnocancel("Formatos", f"'{self.nombre_var.get()}' tiene cambios sin guardar.\n\n¿Guardarlos?",
+                                      parent=self)
+        return False if r is None else self._save() if r else True
+
+    def _abrir(self, nombre):
+        self._mostrar(nombre, config["micro_formats"][nombre])
+        self._refresh_list(nombre)
+
+    def _on_select(self, _e=None):
+        sel = self.listbox.curselection()
+        if not sel or self.listbox.get(sel[0]) == self._actual:
+            return
+        nombre = self.listbox.get(sel[0])
+        if self._puede_salir():
+            self._abrir(nombre)
+        else:
+            self._refresh_list(self._actual)
+
+    def _cerrar(self):
+        if self._puede_salir():
+            self.destroy()
+
+    # ------------------------------------------------------------ acciones
+    def _libre(self, base):
+        """'Sysco' -> 'Sysco (copia)', 'Sysco (copia 2)'…"""
+        n, nombre = 1, f"{base} (copia)"
+        while nombre in config["micro_formats"]:
+            n += 1
+            nombre = f"{base} (copia {n})"
+        return nombre
+
+    def _copiar(self):
+        if self.param_rows:
+            MicroFormatEditor._copiado = (self.nombre_var.get().strip(), copy.deepcopy(self._leer()))
+            self._avisar(f"Copiado: {self._copiado[0]}. Pégalo para crear otro formato igual.")
+
+    def _pegar(self):
+        if not self._copiado:
+            self._avisar("Primero copia un formato.", False)
+        elif self._puede_salir():
+            base, fmt = self._copiado
+            nombre = self._libre(base)
+            config["micro_formats"][nombre] = copy.deepcopy(fmt)
+            save_config(config)
+            self._abrir(nombre)
+            self._avisar(f"✔ Creado '{nombre}'. Escribe el nombre nuevo y guarda.")
+            self.e_nombre.focus_set()
+            self.e_nombre.select_range(0, tk.END)
+
+    def _duplicar(self):
+        if self.param_rows:
+            previo = self._copiado
+            self._copiar()
+            self._pegar()
+            MicroFormatEditor._copiado = previo
+
+    def _copiar_params(self):
+        marcados = [r["marca"].get() for r in self.param_rows]
+        if not any(marcados):
+            self._avisar("Marca con la casilla los parámetros que quieres copiar.", False)
+            return
+        params = [{k: v.get() for k, v in r.items() if k != "marca"} for r, m in zip(self.param_rows, marcados) if m]
+        MicroFormatEditor._params = (self.nombre_var.get(), params)
+        self._avisar("Copiados: " + ", ".join(p["nombre"] for p in params) + ". Abre otro formato y pégalos.")
+
+    def _pegar_params(self):
+        if not self._params:
+            self._avisar("Primero marca y copia parámetros.", False)
+            return
+        ya = {r["clave"].get().strip() for r in self.param_rows}
+        nuevos = [p for p in self._params[1] if p["clave"] not in ya]
+        for p in nuevos:
+            self._add_row(p)
+        rep = len(self._params[1]) - len(nuevos)
+        self._avisar((f"Agregados: {', '.join(p['nombre'] for p in nuevos)}. Falta guardar." if nuevos else
+                      "Este formato ya tenía esos parámetros.") + (f" ({rep} ya estaban)" if rep and nuevos else ""), bool(nuevos))
 
     def _save(self):
-        name = self.nombre_var.get().strip()
-        if not name:
-            messagebox.showwarning("Error", "El nombre no puede estar vacío.")
-            return
-        params = []
-        for rv in self.param_rows:
-            params.append({k: v.get() for k, v in rv.items()})
-        if name in config.get("formatos_borrados", []):
-            config["formatos_borrados"].remove(name)
-        config["micro_formats"][name] = {
-            "tipo":        self.tipo_var.get(),
-            "descripcion": self.desc_var.get(),
-            "parametros":  params
-        }
+        nombre, fmt = self.nombre_var.get().strip(), self._leer()
+        if not nombre or not fmt["parametros"]:
+            messagebox.showwarning("Formatos", "El formato necesita un nombre y al menos un parámetro.", parent=self)
+            return False
+        for p in fmt["parametros"]:
+            p["nombre"] = p["nombre"] or p["clave"]
+            p["clave"] = p["clave"] or re.sub(r"\W+", "", p["nombre"].title())
+        claves = [p["clave"] for p in fmt["parametros"]]
+        repetidas = sorted({c for c in claves if claves.count(c) > 1})
+        if repetidas:
+            messagebox.showwarning("Formatos", "Hay claves repetidas: " + ", ".join(repetidas) +
+                                   ".\nCada parámetro necesita una clave distinta.", parent=self)
+            return False
+        formatos = config["micro_formats"]
+        if nombre != self._actual and nombre in formatos and not messagebox.askyesno(
+                "Formatos", f"Ya existe '{nombre}'. ¿Reemplazarlo?", parent=self, default="no"):
+            return False
+        renombra = False
+        if self._actual and nombre != self._actual:
+            usado = [e["keyword"] for m in ("client_map", "brand_map") for e in config.get(m, []) if e["formato"] == self._actual]
+            r = True if "(copia" in self._actual else messagebox.askyesnocancel(
+                "Formatos", f"¿Cambiar el nombre de '{self._actual}' a '{nombre}'?\n\nSí = cambia el nombre" +
+                (f" (también en: {', '.join(usado)})" if usado else "") +
+                ".\nNo = crea uno nuevo y deja el anterior como estaba.", parent=self)
+            if r is None:
+                return False
+            renombra = r
+        if renombra:
+            viejo = self._actual
+            formatos.pop(nombre, None)
+            config["micro_formats"] = {(nombre if k == viejo else k): (fmt if k == viejo else f) for k, f in formatos.items()}
+            for m in ("client_map", "brand_map"):
+                for e in config.get(m, []):
+                    if e["formato"] == viejo:
+                        e["formato"] = nombre
+            if "(copia" not in viejo:
+                config.setdefault("formatos_borrados", []).append(viejo)
+        else:
+            formatos[nombre] = fmt
+        if nombre in config.get("formatos_borrados", []):
+            config["formatos_borrados"].remove(nombre)
         save_config(config)
-        self._refresh_list()
-        self.slbl['text'] = f"✔ '{name}' guardado."
+        self._abrir(nombre)
+        self._avisar(f"✔ '{nombre}' guardado.")
+        return True
 
     def _new(self):
-        self.nombre_var.set("Nuevo Formato")
-        self.tipo_var.set("simple")
-        self.desc_var.set("")
-        for w in self.psf.winfo_children(): w.destroy()
-        self.param_rows = []
-
-    def _move_up(self):
-        sel = self.listbox.curselection()
-        if not sel or sel[0] == 0: return
-        idx = sel[0]
-        keys = list(config["micro_formats"].keys())
-        keys[idx-1], keys[idx] = keys[idx], keys[idx-1]
-        config["micro_formats"] = {k: config["micro_formats"][k] for k in keys}
-        save_config(config)
-        self._refresh_list()
-        self.listbox.selection_set(idx - 1)
-        self.listbox.see(idx - 1)
-
-    def _move_down(self):
-        sel = self.listbox.curselection()
-        keys = list(config["micro_formats"].keys())
-        if not sel or sel[0] >= len(keys) - 1: return
-        idx = sel[0]
-        keys[idx], keys[idx+1] = keys[idx+1], keys[idx]
-        config["micro_formats"] = {k: config["micro_formats"][k] for k in keys}
-        save_config(config)
-        self._refresh_list()
-        self.listbox.selection_set(idx + 1)
-        self.listbox.see(idx + 1)
-
-    def _sort_az(self):
-        keys = sorted(config["micro_formats"].keys(), key=lambda x: x.lower())
-        config["micro_formats"] = {k: config["micro_formats"][k] for k in keys}
-        save_config(config)
-        self._refresh_list()    
+        if self._puede_salir():
+            self._mostrar("Nuevo formato", {}, guardado=False)
+            self._refresh_list()
+            self._add_row()
+            self.e_nombre.focus_set()
+            self.e_nombre.select_range(0, tk.END)
 
     def _delete(self):
-        sel = self.listbox.curselection()
-        if not sel: return
-        name = self.listbox.get(sel[0])
-        if messagebox.askyesno("Confirmar", f"Eliminar '{name}'?"):
-            config["micro_formats"].pop(name, None)
-            config.setdefault("formatos_borrados", []).append(name)
+        nombre = self._actual
+        if not nombre or len(config["micro_formats"]) < 2:
+            return
+        usado = [e["keyword"] for m in ("client_map", "brand_map") for e in config.get(m, []) if e["formato"] == nombre]
+        if messagebox.askyesno("Formatos", f"¿Eliminar '{nombre}'?" + (
+                f"\n\nLo usan: {', '.join(usado)}. Esos clientes pasarán a otro formato." if usado else ""), parent=self,
+                default="no"):
+            config["micro_formats"].pop(nombre, None)
+            config.setdefault("formatos_borrados", []).append(nombre)
             save_config(config)
-            self._refresh_list()
+            self._abrir(next(iter(config["micro_formats"])))
+            self._avisar(f"'{nombre}' eliminado.")
+
+    def _mover(self, paso):
+        claves = list(config["micro_formats"])
+        i = claves.index(self._actual) if self._actual in claves else -1
+        j = i + paso
+        if i < 0 or not 0 <= j < len(claves):
+            return
+        claves[i], claves[j] = claves[j], claves[i]
+        config["micro_formats"] = {k: config["micro_formats"][k] for k in claves}
+        save_config(config)
+        self._refresh_list(self._actual)
+
+    def _sort_az(self):
+        config["micro_formats"] = {k: config["micro_formats"][k] for k in sorted(config["micro_formats"], key=str.lower)}
+        save_config(config)
+        self._refresh_list(self._actual)
 
 
 # ============================================================

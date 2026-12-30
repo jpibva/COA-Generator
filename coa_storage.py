@@ -106,6 +106,12 @@ def load_config(config_file=CONFIG_FILE):
                 for fname, fdata in DEFAULT_QUALITY_FORMATS.items():
                     if fname not in data["quality_formats"] and fname not in borrados:
                         data["quality_formats"][fname] = fdata
+                # Sysco (v4.1): se agrega una sola vez a los clientes; si el usuario lo quita, no vuelve
+                hechos = data.setdefault("ajustes_aplicados", [])
+                if "sysco" not in hechos:
+                    hechos.append("sysco")
+                    if not any("sysco" in e.get("keyword", "").lower() for e in data["client_map"]):
+                        data["client_map"] = data["client_map"] + [{"keyword": "sysco", "formato": "Sysco"}]
                 if "client_map" not in data:
                     data["client_map"] = DEFAULT_CLIENT_MAP
                 if "brand_map" not in data:

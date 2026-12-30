@@ -134,6 +134,12 @@ def construir_modelo(*, store, info, producto, lotes, ficha, formato_nombre, for
     for p in formato.get("parametros", []):
         clave = clave_std_param(p)
         spec, origen = store.spec_micro(cliente, ficha, clave)
+        if not spec:                       # la ficha no lo trae: la del formato, o la de la regla de ese parámetro
+            # (la regla solo vale para su cliente: no se le pone la spec de VLM a otro)
+            regla = next((x.get("spec", "") for x in store.parametros_extra(cliente, producto)
+                          if x.get("clave") == p["clave"]), "")
+            spec = p.get("spec") or regla
+            origen = "Formato " + formato_nombre if spec else ""
         col = {"clave": p["clave"], "nombre": p["nombre"], "clave_std": clave,
                "spec": spec, "origen": origen,
                "n_series": bool(p.get("n_series")) and tipo == "n_series"}

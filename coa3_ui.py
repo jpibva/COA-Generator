@@ -247,6 +247,7 @@ class TabCOANuevo(ttk.Frame):
         mb = ttk.Menubutton(top, text="☰ Más", style="Menu.TMenubutton")
         self.menu_mas = tk.Menu(mb, tearoff=0)
         self.menu_mas.add_command(label="📐  Reglas por cliente", command=self.abrir_reglas)
+        self.menu_mas.add_command(label="🧫  Formatos de microbiología", command=self.abrir_formatos)
         self.menu_mas.add_command(label="⚙  Ajustes del COA", command=self.abrir_ajustes)
         self.menu_tema = tk.Menu(self.menu_mas, tearoff=0)
         self.menu_mas.add_separator()
@@ -586,6 +587,13 @@ class TabCOANuevo(ttk.Frame):
                 self.lotes.update({p: l for p, l in d.get("lotes", {}).items() if p in self.productos})
             self.calidad = {p: c for p, c in d.get("calidad", {}).items() if p in self.productos}
             self.micro = {p: m for p, m in d.get("micro", {}).items() if p in self.productos}
+            pasados = []
+            for p in self.productos:       # borradores de Sysco hechos antes de que existiera su formato
+                if self.formatos.get(p) == "Estándar" and "Sysco" in config["micro_formats"] and \
+                        _detect_micro_format(self.vars_emb["cliente"].get(), p) == "Sysco":
+                    self.formatos[p] = "Sysco"
+                    pasados.append(p)
+                    R.completar_defecto(config["micro_formats"]["Sysco"], self.micro.get(p))
             self.opciones = {p: o for p, o in d.get("opciones", {}).items() if p in self.productos}
             self.extras = [tuple(x) for x in d.get("extras", [])]
             self.sin_ficha = set(d.get("sin_ficha", [])) & set(self.productos)
@@ -594,6 +602,11 @@ class TabCOANuevo(ttk.Frame):
         finally:
             self._cargando = False
         self._refrescar()
+        if pasados:
+            messagebox.showinfo("Formato Sysco", "Este borrador usaba el formato Estándar y pasó al formato Sysco, que "
+                                "agrega Hepatitis A y Norovirus:\n\n" + "\n".join(f"• {p}" for p in pasados) +
+                                "\n\nLos lotes que ya tenían micro quedaron con 'Negative' en ambos. "
+                                "Confírmalo con el informe del laboratorio antes de emitir.", parent=self)
 
     @staticmethod
     def _texto_avance(estado, p):
@@ -647,6 +660,14 @@ class TabCOANuevo(ttk.Frame):
                                           style="Info.TLabel")
                 self.lbl_pl.configure(text=f"Borrador: {d.get('info', {}).get('embarque') or clave}",
                                       style="Info.TLabel")
+
+    def abrir_formatos(self):
+        from coa_dialogs import MicroFormatEditor
+        sel = self.tree.selection()
+        actual = self.formatos.get(self.productos[int(sel[0])]) if sel else None
+        self.wait_window(MicroFormatEditor(self, actual))
+        if self.productos:
+            self._refrescar()
 
     def abrir_registro(self):
         if not os.path.exists(R.F_REGISTRO):
@@ -713,6 +734,7 @@ class TabCOANuevo(ttk.Frame):
 
         def ok():
             self.formatos[p] = v.get()                # los resultados ya digitados se conservan
+            R.completar_defecto(config["micro_formats"].get(v.get(), {}), self.micro.get(p))
             win.destroy()
             self._refrescar()
         ttk.Button(win, style="Accent.TButton", text="Aceptar", command=ok).pack(pady=10)

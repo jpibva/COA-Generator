@@ -55,8 +55,10 @@ def tiene_trabajo(d):
 def faltan_micro(formato, resultados):
     """Nombres de los parámetros que hay que digitar y siguen vacíos en un lote."""
     r, out = resultados or {}, []
+    con_dato = _con_dato(r)
     for p in (formato or {}).get("parametros", []):
-        if not p.get("ingresar"):
+        # los que traen valor por defecto solo faltan si el lote ya tiene micro y quedaron en blanco
+        if not p.get("ingresar") and not (con_dato and p.get("defecto")):
             continue
         k = p["clave"]
         if p.get("n_series") and (formato or {}).get("tipo") == "n_series":
@@ -66,6 +68,20 @@ def faltan_micro(formato, resultados):
         elif not str(r.get(k) or "").strip():
             out.append(p["nombre"])
     return out
+
+
+def completar_defecto(formato, lotes):
+    """Pone el valor por defecto de los parámetros en blanco, en los lotes que ya tienen micro.
+
+    Sirve al pasar a un formato con más parámetros (por ejemplo, de Estándar a Sysco).
+    """
+    if (formato or {}).get("tipo") == "n_series":
+        return
+    for r in (lotes or {}).values():
+        if _con_dato(r):
+            for p in formato.get("parametros", []):
+                if p.get("defecto") and not str(r.get(p["clave"]) or "").strip():
+                    r[p["clave"]] = p["defecto"]
 
 
 def avance(estado, producto, formatos):

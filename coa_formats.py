@@ -76,6 +76,22 @@ DEFAULT_MICRO_FORMATS = {
             {"nombre": "Norovirus",                     "clave": "Norovirus",    "defecto": "Negative", "ingresar": False, "sinonimos": "norovirus"},
         ]
     },
+    "Sysco": {
+        "tipo": "simple",
+        "descripcion": "Estándar + Hepatitis A y Norovirus",
+        "parametros": [
+            {"nombre": "Total Plate Count",             "clave": "TPC",          "defecto": "",         "ingresar": True,  "sinonimos": "total plate count,total plate,ram"},
+            {"nombre": "Total Coliforms",               "clave": "Coliforms",    "defecto": "<10",      "ingresar": False, "sinonimos": "total coliforms,coliforms"},
+            {"nombre": "E. coli",                       "clave": "Ecoli",        "defecto": "<10",      "ingresar": False, "sinonimos": "e. coli,e.coli"},
+            {"nombre": "Yeast",                         "clave": "Yeast",        "defecto": "",         "ingresar": True,  "sinonimos": "yeast"},
+            {"nombre": "Mold",                          "clave": "Mold",         "defecto": "",         "ingresar": True,  "sinonimos": "mold,moulds"},
+            {"nombre": "Staphylococcus aureus",         "clave": "Staph",        "defecto": "<10",      "ingresar": False, "sinonimos": "staphylococcus,coagulase"},
+            {"nombre": "Salmonella sp.",                "clave": "Salmonella",   "defecto": "Negative", "ingresar": False, "sinonimos": "salmonella"},
+            {"nombre": "Listeria sp.",                  "clave": "Listeria",     "defecto": "Negative", "ingresar": False, "sinonimos": "listeria"},
+            {"nombre": "Hepatitis A",                   "clave": "HepA",         "defecto": "Negative", "spec": "Negative in 25 g", "ingresar": False, "sinonimos": "hepatitis a,hepatitis"},
+            {"nombre": "Norovirus",                     "clave": "Norovirus",    "defecto": "Negative", "spec": "Negative in 25 g", "ingresar": False, "sinonimos": "norovirus"},
+        ]
+    },
     "Woodland Partners": {
         "tipo": "simple",
         "descripcion": "Woodland Partners convencional y orgánico",
@@ -696,6 +712,7 @@ DEFAULT_CLIENT_MAP = [
     {"keyword": "woolworths",  "formato": "Woolworths / Macro"},
     {"keyword": "macro",       "formato": "Woolworths / Macro"},
     {"keyword": "vlm",         "formato": "VLM Kit Estandar"},
+    {"keyword": "sysco",       "formato": "Sysco"},
     {"keyword": "great value", "formato": "VLM Great Value"},
 ]
 DEFAULT_BRAND_MAP = [
