@@ -61,13 +61,11 @@ def vencimientos_pl(pdf_path):
     out = {}
     try:
         with pdfplumber.open(pdf_path) as pdf:
-            from coa_pdf import _texto_por_posicion
+            from coa_pdf import FILA_LOTE, _texto_por_posicion, base_lote
             texto = "\n".join(_texto_por_posicion(p) for p in pdf.pages)
-        rx = re.compile(r"^(\d{5}(?:-\d+)?)\s+[\d.,]+\s+[\d.,]+\s+[\d.,]+\s+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})"
-                        r"(?:\s+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}))?", re.M)
-        for m in rx.finditer(texto):
-            if m.group(3):
-                out[m.group(1).split("-")[0]] = m.group(3)
+        for m in FILA_LOTE.finditer(texto):
+            if m["venc"]:
+                out[base_lote(m["lote"].replace(" ", ""))] = m["venc"]
     except Exception:
         pass
     return out
@@ -75,12 +73,13 @@ def vencimientos_pl(pdf_path):
 
 def agrupar_lotes(filas_pl, producto, vencimientos=None, vida_util_meses=24):
     """Lotes de un producto (sumando sub-lotes 12345-1, 12345-2) ordenados por producción."""
+    from coa_pdf import base_lote
     vencimientos = vencimientos or {}
     agg = {}
     for f in filas_pl:
         if f.get("producto") != producto:
             continue
-        base = str(f["lote"]).split("-")[0]
+        base = base_lote(f["lote"])
         try:
             q = float(f.get("cantidad") or 0)
         except ValueError:

@@ -64,6 +64,20 @@ def _parse_pdf_weight(txt):
     return f"{val:.2f}".rstrip("0").rstrip(".") if val % 1 else str(int(val))
 
 
+# Fila de un lote: código, cajas, kilos netos, kilos brutos, producción y (a veces) vencimiento.
+# El código puede traer letras (12316VAL): se reconoce por su lugar en la fila, no por su forma.
+FILA_LOTE = re.compile(
+    r"^[ \t]*(?P<lote>(?=\S*\d)[A-Z0-9][A-Z0-9/._-]*(?:[ \t][A-Z]{1,5})?)[ \t]+(?P<cajas>\d[\d,.]*)[ \t]+(?P<neto>\d[\d,.]*)"
+    r"[ \t]+(?P<bruto>\d[\d,.]*)[ \t]+(?P<prod>\d{1,2}[/-]\d{1,2}[/-]\d{2,4})(?:[ \t]+(?P<venc>\d{1,2}[/-]\d{1,2}[/-]\d{2,4}))?",
+    re.MULTILINE)
+
+
+def base_lote(lote):
+    """Lote sin el número de sub-lote: 63071-2 -> 63071. Los códigos con letras quedan completos."""
+    m = re.fullmatch(r"(\d+)-\d+", str(lote).strip())
+    return m.group(1) if m else str(lote).strip()
+
+
 def _texto_por_posicion(page, tol=3):
     """Arma el texto de la página línea por línea según la posición de cada palabra.
     Algunos PL guardan el texto desordenado por dentro (productos y lotes mezclados);
@@ -88,7 +102,7 @@ def _texto_por_posicion(page, tol=3):
         # La "s" de "Kgs" partida en dos renglones se cuela en la fila de un lote, en cualquier posición:
         # 6.098,s40 / s2.116,80 / 1.780,80s / "1.780,80 s 2.116,80". Solo se limpia en filas que parten
         # con un número (lotes), para no tocar nombres de producto.
-        if re.match(r"\d", t):
+        if re.match(r"\d", t) or re.search(r"\d\d?[/-]\d\d?[/-]\d{4}", t) and re.match(r"[A-Z]*\d", t):
             t = re.sub(r"(?<![A-Za-z])s(?=[\d.,])", "", t)
             t = re.sub(r"(?<=[\d.,])s(?![A-Za-z])", "", t)
             t = re.sub(r"(?<=\s)s(?=\s)", "", t)
@@ -136,16 +150,15 @@ def extract_data_from_pdf(pdf_path):
             product_name = m.group(1).strip() if m else "Producto Desconocido"
             uw = re.search(r'Net\s*Weight\s*\(unit\).*?\n\s*([\d,.]+)\s*Kgs?\b', block, re.IGNORECASE | re.DOTALL)
             unit_weight = uw.group(1).replace(',', '.') if uw else "0"
-            lot_pat = re.compile(r"^(\d{5}(?:-\d+)?)\s+([\d,.]+)\s+([\d,.]+)\s+([\d,.]+)\s+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})", re.MULTILINE)
             lots = []
-            for match in lot_pat.finditer(block):
+            for match in FILA_LOTE.finditer(block):
                 lots.append({
                     "producto":         product_name,
-                    "lote":             match.group(1),
-                    "cantidad":         _parse_pdf_boxes(match.group(2)),
-                    "peso_neto_total":  _parse_pdf_weight(match.group(3)),
-                    "peso_bruto_total": _parse_pdf_weight(match.group(4)),
-                    "fecha_produccion": match.group(5),
+                    "lote":             match["lote"].replace(" ", ""),
+                    "cantidad":         _parse_pdf_boxes(match["cajas"]),
+                    "peso_neto_total":  _parse_pdf_weight(match["neto"]),
+                    "peso_bruto_total": _parse_pdf_weight(match["bruto"]),
+                    "fecha_produccion": match["prod"],
                     "peso_x_unidad":    unit_weight
                 })
             if lots:

@@ -34,6 +34,7 @@ from coa_busquedas import QualityHistoryDialog, ShipmentSearchDialog
 from coa_generacion import construir_documento, revisar_plantilla
 # Algunos nombres se re-exportan para compatibilidad (pruebas y scripts externos).
 from coa_pdf import (  # noqa: F401
+    base_lote,
     _parse_pdf_boxes, _parse_pdf_number, _parse_pdf_weight,
     detect_palletized, extract_data_from_pdf, format_shipment_number,
 )
@@ -1631,7 +1632,7 @@ class COAGeneratorApp:
         lotes = []
         for p in self.all_data.get("products", []):
             if p["producto"] == producto:
-                base = p["lote"].split("-")[0]
+                base = base_lote(p["lote"])
                 if base not in lotes:
                     lotes.append(base)
         return lotes
@@ -1987,7 +1988,7 @@ class COAGeneratorApp:
                 if not df: continue
                 agg = {}
                 for lot in df:
-                    base = lot['lote'].split('-')[0]
+                    base = base_lote(lot['lote'])
                     try:    qty = float(lot['cantidad'])
                     except: qty = 0
                     if base not in agg:

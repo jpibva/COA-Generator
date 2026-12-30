@@ -380,7 +380,9 @@ class TabCOANuevo(ttk.Frame):
             messagebox.showerror("PL", f"No se pudo leer el PL:\n{e}", parent=self)
             return
         if not data.get("products"):
-            messagebox.showwarning("PL", "No encontré lotes en este PL.", parent=self)
+            messagebox.showwarning(
+                "PL", "No pude reconocer los lotes de este PL: puede venir escaneado como imagen o con otro formato.\n\n"
+                      "Mientras tanto puedes hacerlo con ✍ COA manual.", parent=self)
             return
         if self._job_guardar:                      # no perder lo último escrito en el embarque anterior
             self.after_cancel(self._job_guardar)

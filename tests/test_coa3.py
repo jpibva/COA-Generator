@@ -257,3 +257,18 @@ def test_temas_se_leen_y_se_aplican():
             root.update()
     finally:
         root.destroy()
+
+
+def test_lotes_con_letras():
+    """E-10217: el lote '12316VAL' no se reconocía porque se exigían 5 dígitos."""
+    import coa3_doc as D
+    from coa_pdf import FILA_LOTE, base_lote
+    texto = ("Product: BLACKBERRIES\n12316VAL 3.640 16.525,60 18.709,60 23/11/2026 23/11/2028\n"
+             "63071-2 280 1.016,40 1.200,00 03/11/2026\nVF-2210 10 100,00 110,00 01/11/2026 01/11/2028\n"
+             "Total: 3.640 Cases 16.525,60 Kgs 18.709,60 Kgs\nEx-Factory: 07/12/2026\n4,54 Kgs")
+    assert [(m["lote"], m["cajas"], m["venc"]) for m in FILA_LOTE.finditer(texto)] == [
+        ("12316VAL", "3.640", "23/11/2028"), ("63071-2", "280", None), ("VF-2210", "10", "01/11/2028")]
+    assert [base_lote(x) for x in ("63071-2", "12316VAL", "VF-2210", "63071")] == ["63071", "12316VAL", "VF-2210", "63071"]
+    fila = lambda lote: {"producto": "P", "lote": lote, "cantidad": "5", "fecha_produccion": "23/11/2026"}
+    assert [(x["lote"], x["cajas"]) for x in D.agrupar_lotes([fila("63071-1"), fila("63071-2"), fila("12316VAL")], "P")] == [
+        ("12316VAL", 5), ("63071", 10)]
