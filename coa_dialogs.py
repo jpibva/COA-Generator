@@ -573,14 +573,15 @@ class MicroFormatEditor(tk.Toplevel):
 
     _copiado = None      # (nombre, formato) copiado con Ctrl+C
     _params = None       # (nombre de origen, [parámetros]) marcados para llevar a otro formato
-    COLS = (("nombre", "Nombre parámetro", 24), ("clave", "Clave", 12), ("defecto", "Por defecto", 11),
-            ("spec", "Spec si la ficha no la trae", 20), ("ingresar", "Se digita", 0), ("n_series", "n=5", 0),
-            ("sinonimos", "Sinónimos (con coma)", 24))
+    # (dato, título, ancho). Ancho 0 = casilla
+    COLS = (("nombre", "Nombre parámetro", 22), ("clave", "Clave", 11), ("defecto", "Por defecto", 13),
+            ("spec", "Spec si la ficha\nno la trae", 17), ("ingresar", "¿Se digita\nen cada lote?", 0),
+            ("n_series", "¿Lleva\nn=5?", 0), ("sinonimos", "Sinónimos (con coma)", 16))
 
     def __init__(self, parent, inicial=None):
         super().__init__(parent)
         self.title("Formatos de microbiología")
-        w, h = min(Z.px(1180), self.winfo_screenwidth() - 40), min(Z.px(640), self.winfo_screenheight() - 100)
+        w, h = min(Z.px(1300), self.winfo_screenwidth() - 40), min(Z.px(640), self.winfo_screenheight() - 100)
         self.geometry(f"{w}x{h}+{(self.winfo_screenwidth() - w) // 2}+{max(0, (self.winfo_screenheight() - h) // 2 - 30)}")
         self.transient(parent.winfo_toplevel())
         self.grab_set()
@@ -633,13 +634,13 @@ class MicroFormatEditor(tk.Toplevel):
         top.pack(fill=tk.X, pady=(0, 6))
         self.nombre_var, self.desc_var, self.tipo_var = tk.StringVar(), tk.StringVar(), tk.StringVar(value="simple")
         ttk.Label(top, text="Nombre:").grid(row=0, column=0, sticky=tk.E, padx=(0, 5))
-        self.e_nombre = ttk.Entry(top, textvariable=self.nombre_var, width=34)
+        self.e_nombre = ttk.Entry(top, textvariable=self.nombre_var, width=26)
         self.e_nombre.grid(row=0, column=1, sticky=tk.W)
         ttk.Label(top, text="Tipo:").grid(row=0, column=2, sticky=tk.E, padx=(14, 5))
         ttk.Combobox(top, textvariable=self.tipo_var, values=["simple", "camerican", "n_series"], state="readonly",
                      width=12).grid(row=0, column=3, sticky=tk.W)
         ttk.Label(top, text="Descripción:").grid(row=1, column=0, sticky=tk.E, padx=(0, 5), pady=4)
-        ttk.Entry(top, textvariable=self.desc_var, width=66).grid(row=1, column=1, columnspan=3, sticky=tk.W)
+        ttk.Entry(top, textvariable=self.desc_var, width=40).grid(row=1, column=1, columnspan=3, sticky="ew")
 
         pb = ttk.Frame(right)
         pb.pack(side=tk.BOTTOM, fill=tk.X, pady=4)
@@ -651,14 +652,28 @@ class MicroFormatEditor(tk.Toplevel):
             side=tk.LEFT, padx=10)
         cf = ttk.Frame(right)
         cf.pack(fill=tk.BOTH, expand=True)
+        # Los títulos van fuera de la zona que se desplaza: así nunca se pierden al bajar
+        self.hcanvas = tk.Canvas(cf, highlightthickness=0, height=10)
+        self.hcanvas.pack(side=tk.TOP, fill=tk.X)
+        self.hsf = ttk.Frame(self.hcanvas)
+        self.hcanvas.create_window((0, 0), window=self.hsf, anchor="nw")
+        self.titulos = {}
+        for i, (k, titulo, ancho) in enumerate(self.COLS, 2):
+            t = self.titulos[k] = ttk.Label(self.hsf, text=titulo, font=("Segoe UI", 8, "bold"),
+                                            justify=tk.LEFT if ancho else tk.CENTER)
+            t.grid(row=0, column=i, sticky="sw" if ancho else "s", padx=3)
+        self.sbx = ttk.Scrollbar(cf, orient="horizontal", command=self._mover_x)
         self.pcanvas = tk.Canvas(cf, highlightthickness=0, height=60)
         sb = ttk.Scrollbar(cf, orient="vertical", command=self.pcanvas.yview)
         self.psf = ttk.Frame(self.pcanvas)
-        self.psf.bind("<Configure>", lambda e: self.pcanvas.configure(scrollregion=self.pcanvas.bbox("all")))
-        self.pcanvas.create_window((0, 0), window=self.psf, anchor="nw")
-        self.pcanvas.configure(yscrollcommand=sb.set)
+        self.psf.columnconfigure(len(self.COLS) + 1, weight=1)      # los sinónimos ocupan lo que sobra
+        self._id_filas = self.pcanvas.create_window((0, 0), window=self.psf, anchor="nw")
+        self.psf.bind("<Configure>", lambda e: self._alinear())
+        self.pcanvas.bind("<Configure>", lambda e: self._alinear())
+        self.pcanvas.configure(yscrollcommand=sb.set, xscrollcommand=self.sbx.set)
         sb.pack(side="right", fill="y")
         self.pcanvas.pack(side="left", fill="both", expand=True)
+        self.tipo_var.trace_add("write", lambda *_: self._ver_n5())
 
         def rueda(e):
             if self.pcanvas.yview() != (0.0, 1.0):
@@ -667,12 +682,48 @@ class MicroFormatEditor(tk.Toplevel):
         self.bind("<MouseWheel>", rueda)
         self._refresh_list()
 
+    def _mover_x(self, *a):
+        self.pcanvas.xview(*a)
+        self._titulos_a_su_lugar()
+
+    def _alinear(self):
+        """Cada título encima de su columna, con cualquier tema, zoom o tamaño de ventana."""
+        for i, (k, _, _a) in enumerate(self.COLS, 2):     # la columna nunca más angosta que su título
+            visible = self.titulos[k].winfo_manager()
+            self.psf.columnconfigure(i, minsize=self.titulos[k].winfo_reqwidth() + 6 if visible else 0)
+        ancho = max(self.pcanvas.winfo_width(), self.psf.winfo_reqwidth())
+        self.pcanvas.itemconfigure(self._id_filas, width=ancho)
+        self.pcanvas.configure(scrollregion=(0, 0, ancho, self.psf.winfo_reqheight()))
+        if self.psf.winfo_reqwidth() > self.pcanvas.winfo_width() > 1:
+            if not self.sbx.winfo_manager():
+                self.sbx.pack(side=tk.BOTTOM, fill=tk.X, before=self.hcanvas)
+        elif self.sbx.winfo_manager():
+            self.sbx.pack_forget()
+        self.after_idle(self._titulos_a_su_lugar)      # recién ahí las filas tienen su tamaño definitivo
+
+    def _titulos_a_su_lugar(self):
+        if not self.winfo_exists():
+            return
+        izq, ancho, alto = self.pcanvas.canvasx(0), self.psf.winfo_width(), self.hsf.winfo_reqheight()
+        for i in range(len(self.COLS) + 2):
+            self.hsf.columnconfigure(i, minsize=self.psf.grid_bbox(i, 0)[2] if self.param_rows else 0)
+        # los títulos tienen un poco más de ancho que las filas (la barra vertical): se compensa al desplazar
+        total = ancho + max(0, self.hcanvas.winfo_width() - self.pcanvas.winfo_width())
+        self.hcanvas.configure(height=alto, scrollregion=(0, 0, total, alto))
+        self.hcanvas.xview_moveto(izq / total)
+
+    def _ver_n5(self):
+        """La casilla n=5 solo cuenta en los formatos n_series: en los demás no se muestra."""
+        for w in [self.titulos["n_series"]] + [r["_n5"] for r in self.param_rows]:
+            w.grid() if self.tipo_var.get() == "n_series" else w.grid_remove()
+        self.after_idle(lambda: self.winfo_exists() and self._alinear())
+
     # ------------------------------------------------------------ datos
     def _leer(self):
         """El formato tal como está escrito en pantalla."""
         params = []
         for rv in self.param_rows:
-            p = {k: (v.get().strip() if isinstance(v.get(), str) else v.get()) for k, v in rv.items() if k != "marca"}
+            p = {k: (v.get().strip() if isinstance(v.get(), str) else v.get()) for k, v in rv.items() if k not in ("marca", "_n5")}
             if not p["spec"]:
                 p.pop("spec")
             if p["nombre"] or p["clave"]:
@@ -691,28 +742,31 @@ class MicroFormatEditor(tk.Toplevel):
         for w in self.psf.winfo_children():
             w.destroy()
         self.param_rows = []
-        for i, (_, titulo, _a) in enumerate(self.COLS):
-            ttk.Label(self.psf, text=titulo, font=("Segoe UI", 8, "bold"), style="Nota.TLabel").grid(
-                row=0, column=i + 1, sticky=tk.W, padx=3)
+        self.pcanvas.yview_moveto(0)
         for p in params:
             self._add_row(p)
 
     def _add_row(self, param=None):
-        param, i = param or {}, len(self.param_rows) + 1
+        param, i = param or {}, len(self.param_rows)
         rv = {"marca": tk.BooleanVar(value=False)}
         ttk.Checkbutton(self.psf, variable=rv["marca"]).grid(row=i, column=0)
-        for c, (k, _, ancho) in enumerate(self.COLS, 1):
+        # la ✕ va al principio: a la derecha quedaba fuera de la vista en pantallas chicas
+        ttk.Button(self.psf, text="✕", width=2, command=lambda: self._remove_row(rv)).grid(row=i, column=1, padx=(0, 3))
+        for c, (k, _, ancho) in enumerate(self.COLS, 2):
             if ancho:
                 rv[k] = tk.StringVar(value=param.get(k, "") or "")
-                ttk.Entry(self.psf, textvariable=rv[k], width=ancho).grid(row=i, column=c, padx=2, pady=1)
+                ttk.Entry(self.psf, textvariable=rv[k], width=ancho).grid(row=i, column=c, padx=2, pady=1, sticky="ew")
             else:
                 rv[k] = tk.BooleanVar(value=bool(param.get(k, False)))
-                ttk.Checkbutton(self.psf, variable=rv[k]).grid(row=i, column=c, padx=6)
-        ttk.Button(self.psf, text="✕", width=2, command=lambda: self._remove_row(rv)).grid(row=i, column=len(self.COLS) + 1)
+                cb = ttk.Checkbutton(self.psf, variable=rv[k])
+                cb.grid(row=i, column=c, padx=6)
+                if k == "n_series":
+                    rv["_n5"] = cb
         self.param_rows.append(rv)
+        self._ver_n5()
 
     def _remove_row(self, rv):
-        self._filas([{k: v.get() for k, v in r.items()} for r in self.param_rows if r is not rv])
+        self._filas([{k: v.get() for k, v in r.items() if k != "_n5"} for r in self.param_rows if r is not rv])
 
     def _refresh_list(self, elegir=None):
         self.listbox.delete(0, tk.END)
@@ -795,7 +849,7 @@ class MicroFormatEditor(tk.Toplevel):
         if not any(marcados):
             self._avisar("Marca con la casilla los parámetros que quieres copiar.", False)
             return
-        params = [{k: v.get() for k, v in r.items() if k != "marca"} for r, m in zip(self.param_rows, marcados) if m]
+        params = [{k: v.get() for k, v in r.items() if k not in ("marca", "_n5")} for r, m in zip(self.param_rows, marcados) if m]
         MicroFormatEditor._params = (self.nombre_var.get(), params)
         self._avisar("Copiados: " + ", ".join(p["nombre"] for p in params) + ". Abre otro formato y pégalos.")
 
